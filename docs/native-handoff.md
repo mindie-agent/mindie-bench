@@ -19,7 +19,7 @@
 
 ## 运行接管试验
 
-使用可信的本地 MindIE-Agent 工作区，需包含 `mindie_agent/exp/tasks.py` 和同步生成的插件。需要 POSIX、Git、Node 以及所选 CLI。首次使用执行 `uv sync --locked --all-extras`。不指定 `--host` 时选三端，重复传入该参数可选子集。每次选择不存在的输出目录。
+使用可信的本地 MindIE-Agent 工作区，需包含 `mindie_agent/exp/tasks.py` 和同步生成的插件。需要 POSIX、Git、Node 以及所选 CLI。首次使用执行 `uv sync --locked --extra export`。不指定 `--host` 时选三端，重复传入该参数可选子集。每次选择不存在的输出目录。
 
 ```sh
 uv run mindie-bench handoff-pilot --agent-root ../MindIE-Agent \

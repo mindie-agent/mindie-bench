@@ -3,7 +3,7 @@
 ## Zero-model demonstration
 
 ```sh
-uv sync --locked --all-extras
+uv sync --locked --extra export
 uv run mindie-bench demo --output reports/demo
 uv run mindie-bench score --input reports/demo/run
 ```
@@ -13,6 +13,13 @@ trials in real OS sandboxes, exercises parent-side CPU replay and an external
 verifier, freezes receipts, and writes JSON/Markdown identity comparisons.
 The fixture is prominently labelled synthetic. It measures no MindIE lift.
 Existing run directories are never overwritten or resumed.
+
+The public CI environment installs the export extra and development dependencies.
+The optional `knowledge` extra pins private Knowledge and Diagnostics revisions.
+Use `uv sync --locked --all-extras` with repository access for the full integration
+suite, then run `uv run --all-extras pytest -m "not live_npu"`. Tests requiring
+the released consumer, organizer or strategy index report skips in public CI.
+Public CI alone cannot establish compatibility with those components.
 
 ## Task eligibility
 
