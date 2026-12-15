@@ -31,6 +31,9 @@ _PURPOSE_ALIASES: dict[str, str] = {
     "eval": "holdout",
     "validation": "holdout",
     "rsi_eval": "holdout",
+    "rsi_d1": "learn",
+    "rsi_d2": "learn",
+    "diagnostic": "holdout",
 }
 _IDENTITY_FIELDS = (
     "source_id",

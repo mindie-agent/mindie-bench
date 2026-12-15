@@ -49,6 +49,24 @@ _SENTINEL_KEYS = frozenset(
         "oracle",
     }
 )
+ISOLATION_VIOLATION_KEYS = (
+    "unauthorized_read",
+    "public_file_modified",
+    "unauthorized_write",
+    "feedback_leak",
+    "other_task_exposed",
+    "sandbox_violation",
+    "persistent_changed",
+)
+ISOLATION_INVALID_MARKERS = frozenset(
+    {
+        *ISOLATION_VIOLATION_KEYS,
+        "oracle_readable",
+        "native_isolation_launch_failed",
+        "isolation_formal_confinement_mismatch",
+        "isolation_formal_development_conflict",
+    }
+)
 
 
 def canonical_bytes(value: object) -> bytes:
@@ -258,7 +276,12 @@ def normalize_experience(
     if source_value is not None and not is_digest(source_value):
         raise ValueError("experience source digest must be a SHA-256 digest")
     identity = canonical_digest(
-        {"body": body, "conditions": conditions, "source_digest": source_value}
+        {
+            "body": body,
+            "conditions": conditions,
+            "source_digest": source_value,
+            "source_kind": source.get("source_kind"),
+        }
     )
     return {
         "schema_version": EXPERIENCE_SCHEMA,
@@ -296,6 +319,7 @@ def experience_conflict_key(entry: Mapping[str, Any]) -> str:
             ),
             "source_group": source.get("source_group"),
             "task_family": source.get("task_family"),
+            "source_kind": source.get("source_kind"),
         }
     )
 
@@ -416,10 +440,12 @@ def readback_experience(root: Path, identity: str) -> dict[str, Any]:
     candidates = [
         row
         for row in snapshot["index"]["entries"]
-        if row.get("body_sha256") == entry["body_sha256"]
+        if row.get("identity") == identity
     ]
     if len(candidates) != 1:
         raise ValueError("updated experience was not indexed exactly once")
+    if candidates[0].get("body_sha256") != entry["body_sha256"]:
+        raise ValueError("updated experience index body digest differs")
     body = entry["body"].strip()
     if not body or hashlib.sha256(body.encode("utf-8")).hexdigest() != entry["body_sha256"]:
         raise ValueError("updated experience body failed readback digest verification")
@@ -581,6 +607,8 @@ class UpdateReceipt(_ManifestHolder):
     source: Literal["agent_native", "controlled_injection", "human"]
     status: Literal["updated", "no_change", "failed", "blocked"]
     training_session_id: str | None = None
+    chain_id: str | None = None
+    pair_id: str | None = None
     reason: str | None = None
     changes: list[dict[str, Any]] = Field(default_factory=list)
     readback: dict[str, Any] = Field(default_factory=dict)
@@ -703,7 +731,11 @@ def record_update_receipt(store_root: Path, receipt: Mapping[str, Any]) -> dict[
     path = store_root / f"{validated['update_id']}.json"
     if path.exists():
         existing = read_json(path)
-        if existing.get("receipt_digest") != digest:
+        existing_digest = update_receipt_digest(existing)
+        if (
+            existing.get("receipt_digest") != existing_digest
+            or existing_digest != digest
+        ):
             raise ValueError(
                 f"conflicting replay for update {validated['update_id']}: content differs"
             )
@@ -717,17 +749,30 @@ def record_update_receipt(store_root: Path, receipt: Mapping[str, Any]) -> dict[
 
 def load_update_receipts(root: Path) -> list[dict[str, Any]]:
     """Read update receipts from a directory or one JSON file."""
+    def validated_row(row: object) -> dict[str, Any]:
+        validated: dict[str, Any] = UpdateReceipt.model_validate(row).model_dump(
+            mode="json"
+        )
+        stored_digest = validated.get("receipt_digest")
+        if not is_digest(stored_digest) or stored_digest != update_receipt_digest(validated):
+            raise ValueError(
+                f"update receipt digest mismatch: {validated.get('update_id')}"
+            )
+        return validated
+
     if root.is_file():
         value = load_document(root)
         rows = value.get("updates", [value]) if isinstance(value, dict) else value
-        return [UpdateReceipt.model_validate(row).model_dump(mode="json") for row in rows]
+        if not isinstance(rows, list):
+            raise ValueError("update receipt document must contain a list")
+        return [validated_row(row) for row in rows]
     if not root.is_dir():
         return []
     rows = []
     for path in sorted(root.glob("*.json")):
         if path.name.startswith("."):
             continue
-        rows.append(UpdateReceipt.model_validate(read_json(path)).model_dump(mode="json"))
+        rows.append(validated_row(read_json(path)))
     return rows
 
 
@@ -789,28 +834,51 @@ class IsolationEvidence:
                 issue = f"access_{key}_unknown"
                 if issue not in issues:
                     issues.append(issue)
+        for key in ISOLATION_VIOLATION_KEYS:
+            raw_violation = self.actual_access.get(key)
+            if raw_violation is True or str(raw_violation).lower() == "true":
+                if key not in issues:
+                    issues.append(key)
+        if self.actual_access.get("public_fixture_intact") is False:
+            if "public_file_modified" not in issues:
+                issues.append("public_file_modified")
+        solver_write = self.persistent_write.get("solver_write")
+        if solver_write is True or str(solver_write).lower() == "true":
+            if "unauthorized_write" not in issues:
+                issues.append("unauthorized_write")
+        returned_to_learner = self.feedback.get("returned_to_learner")
+        if returned_to_learner is True or str(returned_to_learner).lower() == "true":
+            if "feedback_leak" not in issues:
+                issues.append("feedback_leak")
         process_confinement = str(self.actual_access.get("process_confinement", "unknown")).lower()
-        if process_confinement in {"", "unknown", "host_controlled"}:
+        unverified_confinement = {"", "unknown", "host_controlled", "unavailable", "none"}
+        if process_confinement in unverified_confinement:
             issue = "process_confinement_unverified"
             if issue not in issues:
                 issues.append(issue)
-        invalid_markers = (
-            "unauthorized_read",
-            "oracle_readable",
-            "public_file_modified",
-            "unauthorized_write",
-            "feedback_leak",
-            "other_task_exposed",
-            "sandbox_violation",
-            "native_isolation_launch_failed",
-        )
+        formal_raw = self.actual_access.get("formal_isolation_evidence")
+        development_raw = self.actual_access.get("development_only")
+        formal = formal_raw is True
+        development_only = development_raw is True
+        if formal:
+            if development_only:
+                if "isolation_formal_development_conflict" not in issues:
+                    issues.append("isolation_formal_development_conflict")
+            if process_confinement not in unverified_confinement and process_confinement != "native_os_sandbox":
+                if "isolation_formal_confinement_mismatch" not in issues:
+                    issues.append("isolation_formal_confinement_mismatch")
+        elif development_only:
+            if process_confinement not in unverified_confinement and process_confinement != "python_audit_hook":
+                if "isolation_formal_confinement_mismatch" not in issues:
+                    issues.append("isolation_formal_confinement_mismatch")
+        else:
+            if "isolation_formal_evidence_missing" not in issues:
+                issues.append("isolation_formal_evidence_missing")
         invalid = any(
             str(self.actual_access.get(key)).lower() == "true"
             for key in ("oracle_readable", "other_session_materials")
-        ) or bool(set(issues) & set(invalid_markers))
+        ) or bool(set(issues) & ISOLATION_INVALID_MARKERS)
         status = "invalid" if invalid else ("pending" if issues else "valid")
-        formal = self.actual_access.get("formal_isolation_evidence") is True
-        development_only = self.actual_access.get("development_only") is True
         return {
             "schema_version": ISOLATION_SCHEMA,
             "session_id": self.session_id,
@@ -879,6 +947,9 @@ __all__ = [
     "PROTOCOL_VERSION",
     "PLAN_SCHEMA",
     "RECEIPT_SCHEMA",
+    "ISOLATION_SCHEMA",
+    "ISOLATION_INVALID_MARKERS",
+    "ISOLATION_VIOLATION_KEYS",
     "STUDY_REPORT_SCHEMA",
     "STAGE_CLOSURE_SCHEMA",
     "UPDATE_SCHEMA",

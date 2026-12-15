@@ -307,6 +307,7 @@ def _evaluate_reference(
         )
         expected = planned
         result["expected"] = expected
+        result["missing"] = max(0, expected - int(result["observed"]))
         result["unit"] = spec.get("unit")
         result["tolerance"] = spec["tolerance"]
         result["direction"] = spec["direction"]
@@ -314,6 +315,11 @@ def _evaluate_reference(
         if result["observed"] == 0 and expected > 0:
             result["status"] = "hold"
             result["reason"] = "continuous_metric_missing"
+        elif result["status"] == "pass" and (
+            result["observed"] < expected or int(result["incomparable"]) > 0
+        ):
+            result["status"] = "hold"
+            result["reason"] = "continuous_metric_incomplete"
         continuous[name] = result
     return {
         "reference": reference_name,
@@ -374,12 +380,35 @@ def evaluate_retention(
     repetitions = int(retention.get("repetitions") or 1)
     candidate_role = _canonical_role(plan, str(retention.get("candidate_role")))
     parent_role = _canonical_role(plan, str(retention.get("parent_role")))
+    if candidate_role == parent_role:
+        raise ValueError("retention candidate and parent roles must differ")
     metrics_spec = list(retention.get("continuous_metrics") or [])
     global_rechecks = int(thresholds.get("rechecks", 1))
     lookup = _cell_lookup(plan)
     block_reasons: list[str] = []
     hold_reasons: list[str] = []
     warnings: list[str] = []
+    domain_task_map: dict[str, str] = {}
+    for domain, spec in sorted(domains.items()):
+        domain_tasks = list(spec.get("tasks") or [])
+        if not domain_tasks:
+            raise ValueError(f"retention domain has no planned tasks: {domain}")
+        anchor_role = _canonical_role(plan, str(spec.get("anchor_role")))
+        if not spec.get("absolute_only") and anchor_role == candidate_role:
+            raise ValueError("retention candidate and anchor roles must differ")
+        for task_id in domain_tasks:
+            if task_id in domain_task_map:
+                raise ValueError(f"retention task belongs to multiple domains: {task_id}")
+            domain_task_map[task_id] = domain
+            task_meta = plan["tasks"].get(task_id)
+            if not isinstance(task_meta, Mapping):
+                raise ValueError(f"retention task is missing from plan: {task_id}")
+            declared_domain = task_meta.get("domain")
+            if declared_domain is not None and str(declared_domain) != domain:
+                raise ValueError(f"retention task domain differs from plan: {task_id}")
+    for task_id in tasks:
+        if task_id not in domain_task_map:
+            raise ValueError(f"retention task has no domain assignment: {task_id}")
 
     # Isolation and revocation are independent of business outcomes.
     for cell in plan["cells"]:
@@ -416,24 +445,6 @@ def evaluate_retention(
             "absolute_only": absolute_only,
             "tasks": domain_tasks,
         }
-        parent_result = _evaluate_reference(
-            plan=plan,
-            evidence=evidence,
-            lookup=lookup,
-            domain=domain,
-            tasks=domain_tasks,
-            repetitions=repetitions,
-            candidate_role=candidate_role,
-            reference_role=parent_role,
-            reference_name="parent",
-            metrics_spec=metrics_spec,
-            global_rechecks=global_rechecks,
-        )
-        parent_result["domain"] = domain
-        parent_domain_results.append(parent_result)
-        parent_planned_total += parent_result["planned_pairs"]
-        by_reference["parent"].append(parent_result)
-        domain_reports["parent"] = parent_result
         if absolute_only:
             standard = spec.get("absolute_standard") or {}
             min_pass_rate = standard.get("min_pass_rate")
@@ -477,6 +488,24 @@ def evaluate_retention(
             domain_reports["absolute"] = absolute_domains[domain]
             by_domain[domain] = domain_reports
             continue
+        parent_result = _evaluate_reference(
+            plan=plan,
+            evidence=evidence,
+            lookup=lookup,
+            domain=domain,
+            tasks=domain_tasks,
+            repetitions=repetitions,
+            candidate_role=candidate_role,
+            reference_role=parent_role,
+            reference_name="parent",
+            metrics_spec=metrics_spec,
+            global_rechecks=global_rechecks,
+        )
+        parent_result["domain"] = domain
+        parent_domain_results.append(parent_result)
+        parent_planned_total += parent_result["planned_pairs"]
+        by_reference["parent"].append(parent_result)
+        domain_reports["parent"] = parent_result
         anchor_result = _evaluate_reference(
             plan=plan,
             evidence=evidence,
@@ -530,15 +559,14 @@ def evaluate_retention(
 
     max_loss = float(thresholds.get("max_loss_rate", 0.0))
     max_regression = float(thresholds.get("max_regression_rate", max_loss))
+    min_retention = float(thresholds.get("min_retention_rate", 1.0))
     min_coverage = float(thresholds.get("min_coverage", 1.0))
     min_sample = int(thresholds.get("min_sample", 1))
     require_all = bool(thresholds.get("require_all_comparable", True))
     enforce_bounds = bool(thresholds.get("enforce_confidence_bounds", False))
     confidence = float(thresholds.get("confidence", 0.95))
 
-    def check_reference(
-        name: str, result: dict[str, Any], *, is_domain_anchor: bool = False
-    ) -> None:
+    def check_reference(name: str, result: dict[str, Any]) -> None:
         if result["N"] == 0:
             hold_reasons.append(f"zero_valid_pairs:{name}")
         if result["old_success_items"] == 0:
@@ -551,12 +579,16 @@ def evaluate_retention(
             exceed_loss = loss_rate is not None and loss_rate > max_loss
             exceed_regression = regression_rate is not None and regression_rate > max_regression
             confirmed = bool(result.get("loss_reconfirmed"))
+            loss_recorded = False
             if enforce_bounds and result["old_success_items"] > 0:
                 interval = wilson_interval(result["L"], result["old_success_items"], confidence)
                 if interval is not None:
                     lower, upper = interval
-                    if interval is not None:
-                        result["loss_interval"] = {"low": lower, "high": upper, "confidence": confidence}
+                    result["loss_interval"] = {
+                        "low": lower,
+                        "high": upper,
+                        "confidence": confidence,
+                    }
                     if upper <= max_loss and not exceed_regression:
                         exceed_loss = exceed_regression = False
                     elif lower > max_loss:
@@ -564,15 +596,21 @@ def evaluate_retention(
                             block_reasons.append(f"loss_over_threshold_confirmed:{name}")
                         else:
                             hold_reasons.append(f"loss_over_threshold_awaiting_recheck:{name}")
-                        return
+                        loss_recorded = True
                     elif exceed_loss or exceed_regression:
                         hold_reasons.append(f"loss_interval_crosses_threshold:{name}")
-                        return
-            if exceed_loss or exceed_regression:
+                        loss_recorded = True
+            if (exceed_loss or exceed_regression) and not loss_recorded:
                 if confirmed:
                     block_reasons.append(f"loss_over_threshold_confirmed:{name}")
                 else:
                     hold_reasons.append(f"loss_over_threshold_awaiting_recheck:{name}")
+            retention_rate = result["retention_rate"]
+            if retention_rate is not None and retention_rate < min_retention:
+                if confirmed:
+                    block_reasons.append(f"retention_below_threshold_confirmed:{name}")
+                else:
+                    hold_reasons.append(f"retention_below_threshold:{name}")
         coverage = result["comparable_coverage"]
         if coverage is not None and coverage < min_coverage:
             hold_reasons.append(f"coverage_below_required:{name}")
@@ -602,14 +640,24 @@ def evaluate_retention(
                 block_reasons.append("loss_over_threshold_confirmed:parent_overall")
             else:
                 hold_reasons.append("loss_over_threshold_awaiting_recheck:parent_overall")
-    if not any(
-        domains.get(domain, {}).get("absolute_only") for domain in domains
-    ) and anchor_overall["old_success_items"] > 0:
+        retention_rate = parent_overall.get("retention_rate")
+        if retention_rate is not None and retention_rate < min_retention:
+            if parent_overall.get("loss_reconfirmed"):
+                block_reasons.append("retention_below_threshold_confirmed:parent_overall")
+            else:
+                hold_reasons.append("retention_below_threshold:parent_overall")
+    if anchor_overall["old_success_items"] > 0:
         if anchor_overall["loss_rate"] is not None and anchor_overall["loss_rate"] > max_loss:
             if anchor_overall.get("loss_reconfirmed"):
                 block_reasons.append("loss_over_threshold_confirmed:anchor_overall")
             else:
                 hold_reasons.append("loss_over_threshold_awaiting_recheck:anchor_overall")
+        retention_rate = anchor_overall.get("retention_rate")
+        if retention_rate is not None and retention_rate < min_retention:
+            if anchor_overall.get("loss_reconfirmed"):
+                block_reasons.append("retention_below_threshold_confirmed:anchor_overall")
+            else:
+                hold_reasons.append("retention_below_threshold:anchor_overall")
 
     # Critical task confirmed failures and hard floors.
     critical_tasks = set(str(item) for item in (retention.get("critical_tasks") or []))
@@ -735,6 +783,8 @@ def evaluate_growth(
     repetitions = int(growth.get("repetitions") or 1)
     candidate_role = _canonical_role(plan, str(growth.get("candidate_role")))
     parent_role = _canonical_role(plan, str(growth.get("parent_role")))
+    if candidate_role == parent_role:
+        raise ValueError("growth candidate and parent roles must differ")
     lookup = _cell_lookup(plan)
     pairs: list[dict[str, Any]] = []
     missing: list[dict[str, Any]] = []
@@ -850,12 +900,27 @@ def joint_retention_verdict(
     by_id: dict[str, dict[str, Any]] = {}
     if isinstance(reports, Mapping):
         for benchmark_id, report in reports.items():
-            by_id[str(benchmark_id)] = dict(report)
+            if not isinstance(report, Mapping):
+                raise ValueError("retention report must be an object")
+            normalized_id = str(benchmark_id)
+            if not normalized_id:
+                raise ValueError("retention report needs benchmark_id")
+            for key in ("benchmark_id", "benchmark"):
+                declared = report.get(key)
+                if declared is not None and str(declared) != normalized_id:
+                    raise ValueError("retention report benchmark identity mismatch")
+            by_id[normalized_id] = dict(report)
     else:
         for report in reports:
+            if not isinstance(report, Mapping):
+                raise ValueError("retention report must be an object")
             benchmark_id = str(report.get("benchmark_id") or report.get("benchmark") or "")
             if not benchmark_id:
                 raise ValueError("retention report needs benchmark_id")
+            if benchmark_id in by_id:
+                raise ValueError(
+                    f"duplicate retention report for benchmark: {benchmark_id}"
+                )
             by_id[benchmark_id] = dict(report)
     required = (
         list(required_benchmarks)

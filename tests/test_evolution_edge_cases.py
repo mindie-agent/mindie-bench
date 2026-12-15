@@ -7,6 +7,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from evolution_test_support import (
+    cell_receipt,
+    frozen_binding,
+    generated_binding,
+    update_receipt,
+)
 
 from mindie_bench.evaluation.evolution_plan import (
     PlanValidationError,
@@ -14,7 +20,6 @@ from mindie_bench.evaluation.evolution_plan import (
     load_plan,
     write_plan,
 )
-from mindie_bench.evaluation.evolution_protocol import canonical_digest
 from mindie_bench.integrations import evolution_exchange as exchange
 from mindie_bench.runner.evolution_study import run_evolution_plan
 from mindie_bench.scorer.evolution import score_evolution
@@ -77,7 +82,7 @@ def test_plan_validation_retention_growth_versions_and_paths(tmp_path: Path):
         }
         for i in range(2)
     ]
-    base = {
+    base: dict[str, Any] = {
         "plan_id": "edge-ret",
         "study_kind": "retention",
         "purpose": "development",
@@ -167,10 +172,14 @@ def test_exchange_validation_errors_and_evaluator_error():
         instructions="fix it",
         required_metrics=(("reward", "ratio"),),
     )
-    mismatch_doc = exchange.manifest_document(
-        spec,
-        (exchange.CaseAssignment(case=mismatch_case, group_id="g1", split="holdout"),),
-    )
+    with pytest.raises(ValueError, match="dataset"):
+        exchange.manifest_document(
+            spec,
+            (exchange.CaseAssignment(case=mismatch_case, group_id="g1", split="holdout"),),
+        )
+    mismatch_doc = exchange.manifest_document(spec, (assignment,))
+    mismatch_doc = json.loads(json.dumps(mismatch_doc))
+    mismatch_doc["assignments"][0]["case"]["dataset_digest"] = "0" * 64
     with pytest.raises(ValueError, match="dataset"):
         exchange.validate_exchange_manifest(
             spec, json.dumps(mismatch_doc).encode()
@@ -208,6 +217,8 @@ def test_exchange_validation_errors_and_evaluator_error():
         evidence_digest=exchange.canonical_digest("evidence", {"e": 1}),
     )
     report = exchange.verdict_document(spec, case, submission, evaluator_verdict)
+    with pytest.raises(ValueError, match="dataset"):
+        exchange.verdict_document(spec, mismatch_case, submission, evaluator_verdict)
     exchange.validate_exchange_report(
         spec,
         case,
@@ -325,37 +336,30 @@ def test_learning_strategy_diagnostic_and_incomplete_swap(tmp_path: Path):
     updates = []
     update_by_role = {}
     for update in plan["updates"]:
-        update_r = {
-            "plan_sha256": plan["plan_sha256"],
-            "plan_id": plan["plan_id"],
-            "branch": update["branch"],
-            "update_id": update["update_id"],
-            "parent_role": update["parent_role"],
-            "child_role": update["child_role"],
-            "parent_version_id": update["parent_version_id"],
-            "parent_manifest_digest": canonical_digest({"p": update["parent_role"]}),
-            "child_version_id": f"v-{update['child_role']}",
-            "child_manifest_digest": canonical_digest({"u": update["update_id"]}),
-            "source": "controlled_injection",
-            "status": "updated",
-            "training_session_id": update["depends_on_cell"],
-        }
+        update_r = update_receipt(plan, update, status="updated")
         updates.append(update_r)
         update_by_role[update["child_role"]] = (update, update_r)
     receipts = []
     for cell in plan["cells"]:
+        if cell["phase"] in {"rsi_d1", "rsi_d2"}:
+            role = cell["version_role"]
+            binding = (
+                frozen_binding(plan, cell)
+                if role == "V0"
+                else generated_binding(*update_by_role[role])
+            )
+            receipts.append(
+                cell_receipt(plan, cell, terminal="completed_pass", binding=binding)
+            )
+            continue
         if cell["phase"] not in {"rsi_eval", "rsi_diagnostic"}:
             continue
         role = cell["version_role"]
         if role == "V0":
-            binding = {"matched": True, "loaded_manifest_digest": plan["versions"]["V0"]["manifest_digest"]}
+            binding = frozen_binding(plan, cell)
         else:
             update, update_r = update_by_role[role if role in update_by_role else "V1"]
-            binding = {
-                "matched": True,
-                "update_id": update["update_id"],
-                "loaded_manifest_digest": update_r["child_manifest_digest"],
-            }
+            binding = generated_binding(update, update_r)
         terminal = "completed_pass"
         if cell["phase"] == "rsi_diagnostic" and cell.get("scoring_scope") == "diagnostic_learning_strategy":
             group = cell["intervention"]["group"]
@@ -367,23 +371,7 @@ def test_learning_strategy_diagnostic_and_incomplete_swap(tmp_path: Path):
             and cell["intervention"]["receiver"] == "V0"
         ):
             continue  # leave one swap combination incomplete
-        receipt = {
-            "cell_id": cell["cell_id"],
-            "task_id": cell["task_id"],
-            "version_role": cell["version_role"],
-            "chain_id": cell.get("chain_id"),
-            "repetition": cell["repetition"],
-            "input_digest": cell["input_digest"],
-            "terminal_status": terminal,
-            "plan_status": "executed",
-            "isolation_status": "valid",
-            "version_binding": binding,
-            "cost": {"wall_seconds": 1.0, "tokens": 1, "metering_complete": True},
-            "metrics": {},
-        }
-        if cell["phase"] == "rsi_eval":
-            receipt["blind_stage_closed"] = True
-        receipts.append(receipt)
+        receipts.append(cell_receipt(plan, cell, terminal=terminal, binding=binding))
     report = score_evolution(plan, {"receipts": receipts, "updates": updates})
     rsi = report["rsi"]
     strategy = rsi["learning_strategy"]
@@ -428,50 +416,32 @@ def test_revocation_propagates_from_v1_to_experimental_descendant(tmp_path: Path
     updates = []
     update_by_role = {}
     for update in plan["updates"]:
-        update_r = {
-            "plan_sha256": plan["plan_sha256"],
-            "plan_id": plan["plan_id"],
-            "branch": update["branch"],
-            "update_id": update["update_id"],
-            "parent_role": update["parent_role"],
-            "child_role": update["child_role"],
-            "parent_version_id": update["parent_version_id"],
-            "parent_manifest_digest": canonical_digest({"p": update["parent_role"]}),
-            "child_version_id": f"v-{update['child_role']}",
-            "child_manifest_digest": canonical_digest({"u": update["update_id"]}),
-            "source": "controlled_injection",
-            "status": "updated",
-        }
+        update_r = update_receipt(plan, update, status="updated")
         updates.append(update_r)
         update_by_role[update["child_role"]] = (update, update_r)
     receipts = []
     for cell in plan["cells"]:
+        if cell["phase"] in {"rsi_d1", "rsi_d2"}:
+            role = cell["version_role"]
+            binding = (
+                frozen_binding(plan, cell)
+                if role == "V0"
+                else generated_binding(*update_by_role[role])
+            )
+            receipts.append(
+                cell_receipt(plan, cell, terminal="completed_pass", binding=binding)
+            )
+            continue
         if cell["phase"] != "rsi_eval":
             continue
         role = cell["version_role"]
         if role == "V0":
-            binding = {"matched": True, "loaded_manifest_digest": plan["versions"]["V0"]["manifest_digest"]}
+            binding = frozen_binding(plan, cell)
         else:
             update, update_r = update_by_role[role]
-            binding = {
-                "matched": True,
-                "update_id": update["update_id"],
-                "loaded_manifest_digest": update_r["child_manifest_digest"],
-            }
+            binding = generated_binding(update, update_r)
         receipts.append(
-            {
-                "cell_id": cell["cell_id"],
-                "task_id": cell["task_id"],
-                "version_role": role,
-                "chain_id": cell.get("chain_id"),
-                "repetition": cell["repetition"],
-                "input_digest": cell["input_digest"],
-                "terminal_status": "completed_pass",
-                "isolation_status": "valid",
-                "version_binding": binding,
-                "blind_stage_closed": True,
-                "cost": {"wall_seconds": 1.0, "tokens": 1, "metering_complete": True},
-            }
+            cell_receipt(plan, cell, terminal="completed_pass", binding=binding)
         )
     report = score_evolution(
         plan,
@@ -494,7 +464,7 @@ def test_retention_recheck_zero_denominator_and_metric_directions(tmp_path: Path
         {"task_id": f"t{i}", "locator": "benchmarks/engineering/field/service-28", "domain": "attn"}
         for i in range(2)
     ]
-    base_config = {
+    base_config: dict[str, Any] = {
         "plan_id": "ret-threshold",
         "study_kind": "retention",
         "purpose": "development",
@@ -523,21 +493,13 @@ def test_retention_recheck_zero_denominator_and_metric_directions(tmp_path: Path
     assert any("zero_valid_pairs" in reason for reason in empty["reasons"])
 
     def rec(cell, terminal, reconfirmed=False):
-        return {
-            "cell_id": cell["cell_id"],
-            "task_id": cell["task_id"],
-            "version_role": cell["version_role"],
-            "repetition": 1,
-            "input_digest": cell["input_digest"],
-            "terminal_status": terminal,
-            "isolation_status": "valid",
-            "version_binding": {
-                "matched": True,
-                "loaded_manifest_digest": plan["versions"][cell["version_role"]]["manifest_digest"],
-            },
-            "cost": {"wall_seconds": 1.0, "tokens": 1, "metering_complete": True},
-            "reconfirmed": reconfirmed,
-        }
+        return cell_receipt(
+            plan,
+            cell,
+            terminal=terminal,
+            binding=frozen_binding(plan, cell),
+            reconfirmed=reconfirmed,
+        )
 
     receipts = []
     for task_id in ("t0", "t1"):
@@ -590,22 +552,18 @@ def test_retention_recheck_zero_denominator_and_metric_directions(tmp_path: Path
         repo=ROOT,
     )
     receipts_hard = []
-    for cell_id, cell in ((c["cell_id"], c) for c in plan["cells"]):
-        receipt = {
-            "cell_id": cell_id,
-            "task_id": cell["task_id"],
-            "version_role": cell["version_role"],
-            "repetition": 1,
-            "input_digest": cell["input_digest"],
-            "terminal_status": "completed_pass",
-            "isolation_status": "valid",
-            "version_binding": {
-                "matched": True,
-                "loaded_manifest_digest": plan["versions"][cell["version_role"]]["manifest_digest"],
-            },
-            "cost": {"wall_seconds": 1.0, "tokens": 1, "metering_complete": True},
-        }
-        receipts_hard.append(receipt)
+    hard_cells = {(cell["task_id"], cell["version_role"]): cell for cell in hard_plan["cells"]}
+    for task_id in ("t0", "t1"):
+        for role in ("candidate", "parent", "anchor"):
+            cell = hard_cells[(task_id, role)]
+            receipts_hard.append(
+                cell_receipt(
+                    hard_plan,
+                    cell,
+                    terminal="completed_pass",
+                    binding=frozen_binding(hard_plan, cell),
+                )
+            )
     hard_report = score_evolution(hard_plan, {"receipts": receipts_hard})
     assert hard_report["retention"]["verdict"] == "BLOCK"
     assert any("hard_limit_exceeded" in reason for reason in hard_report["retention"]["reasons"])

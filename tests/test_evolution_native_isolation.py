@@ -1111,3 +1111,25 @@ def test_native_probe_success_with_stubbed_process_and_wrapper_validation(
         timeout_sec=5,
     )
     assert code == 0 and stdout == b"[]" and stderr == b"" and elapsed >= 0.0
+
+
+def test_native_probe_leaked_reads_is_a_failure() -> None:
+    parsed = {
+        "nonce": "00" * 16,
+        "passed": True,
+        "denied_reads": [],
+        "leaked_reads": ["/secret/path"],
+        "workspace_write_ok": True,
+        "home_write_ok": True,
+        "cwd_ok": True,
+        "home_ok": True,
+        "outbound_network_denied": True,
+        "listener_bind_denied": True,
+        "errors": [],
+    }
+    assert (
+        evolution_native._probe_flag_failure(parsed)
+        == "probe_required_denial_or_write_missing"
+    )
+    parsed["leaked_reads"] = []
+    assert evolution_native._probe_flag_failure(parsed) is None

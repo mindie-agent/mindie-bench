@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+from evolution_test_support import cell_receipt, sign_receipt, update_receipt
 
 from mindie_bench.cli import main
 
@@ -120,75 +121,42 @@ def test_cli_score_accepts_receipts_document_revocations_and_redacts(tmp_path: P
     capsys.readouterr()
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     cells = {cell["role"]: cell for cell in plan["cells"]}
-    # Minimal synthetic document: one blocked candidate pair and private sentinels.
+    # Complete synthetic document: one blocked candidate pair and private sentinels.
     receipts = []
     for role, terminal in (
         ("seed_learning", "completed_pass"),
         ("near_baseline", "completed_pass"),
         ("self_baseline", "completed_pass"),
     ):
-        cell = cells[role]
-        receipts.append(
-            {
-                "cell_id": cell["cell_id"],
-                "task_id": cell["task_id"],
-                "version_role": cell["version_role"],
-                "repetition": cell["repetition"],
-                "input_digest": cell["input_digest"],
-                "terminal_status": terminal,
-                "isolation_status": "valid",
-                "version_binding": {"matched": True},
-                "cost": {"wall_seconds": 1.0, "tokens": 0, "metering_complete": True},
-                "failure_reason": "PRIVATE_SENTINEL_SHOULD_NOT_APPEAR",
-            }
-        )
+        receipt = cell_receipt(plan, cells[role], terminal=terminal)
+        receipt["failure_reason"] = "PRIVATE_SENTINEL_SHOULD_NOT_APPEAR"
+        receipts.append(sign_receipt(receipt))
     candidate = cells["near_candidate"]
     receipts.append(
-        {
-            "cell_id": candidate["cell_id"],
-            "task_id": candidate["task_id"],
-            "version_role": candidate["version_role"],
-            "repetition": candidate["repetition"],
-            "input_digest": candidate["input_digest"],
-            "terminal_status": None,
-            "plan_status": "blocked",
-            "blocked_reason": "update_not_updated:blocked:seed_failed",
-            "isolation_status": "pending",
-            "version_binding": {"matched": False},
-            "cost": {"wall_seconds": None, "not_started": True},
-        }
+        cell_receipt(
+            plan,
+            candidate,
+            plan_status="blocked",
+            isolation="pending",
+            blocked_reason="update_not_updated:blocked:seed_failed",
+            binding={"matched": False, "reason": "blocked"},
+        )
     )
     self_candidate = cells["self_candidate"]
     receipts.append(
-        {
-            "cell_id": self_candidate["cell_id"],
-            "task_id": self_candidate["task_id"],
-            "version_role": self_candidate["version_role"],
-            "repetition": self_candidate["repetition"],
-            "input_digest": self_candidate["input_digest"],
-            "terminal_status": None,
-            "plan_status": "blocked",
-            "blocked_reason": "update_not_updated:blocked:seed_failed",
-            "isolation_status": "pending",
-            "version_binding": {"matched": False},
-            "cost": {"wall_seconds": None, "not_started": True},
-        }
+        cell_receipt(
+            plan,
+            self_candidate,
+            plan_status="blocked",
+            isolation="pending",
+            blocked_reason="update_not_updated:blocked:seed_failed",
+            binding={"matched": False, "reason": "blocked"},
+        )
     )
     update = plan["updates"][0]
     document = {
         "receipts": receipts,
-        "updates": [
-            {
-                "plan_sha256": plan["plan_sha256"],
-                "update_id": update["update_id"],
-                "branch": update["branch"],
-                "parent_version_id": update["parent_version_id"],
-                "parent_manifest_digest": "a" * 64,
-                "source": "controlled_injection",
-                "status": "blocked",
-                "reason": "seed_failed",
-            }
-        ],
+        "updates": [update_receipt(plan, update, status="blocked", reason="seed_failed")],
     }
     doc_path = tmp_path / "receipts.json"
     doc_path.write_text(json.dumps(document), encoding="utf-8")

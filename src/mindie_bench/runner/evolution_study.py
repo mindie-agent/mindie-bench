@@ -84,6 +84,29 @@ from mindie_bench.runner.evolution_runtime import (
 LEARNING_PHASES = frozenset({"learn", "rsi_d1", "rsi_d2"})
 POST_PHASES = frozenset({"rsi_eval", "rsi_diagnostic"})
 POST_BARRIER_ROLES = frozenset({"retention_eval", "growth_eval"})
+_CURRENT_CELL_VOLATILE_PATHS = frozenset(
+    {
+        "workspace",
+        "home",
+        "artifacts",
+        "judge_workspace",
+        "judge_home",
+        "judge.stdout",
+        "judge.stderr",
+        "judge.stdout.stdin",
+        "judge_report.json",
+        "judge_report_sandbox_failure.json",
+        "seed.bin",
+        "solver.stdout",
+        "solver.stderr",
+        "solver.stdout.stdin",
+        "solver_response.json",
+        "native_isolation_probe.stdout",
+        "native_isolation_probe.stderr",
+        "native_isolation_probe.json",
+        "native_isolation.sb",
+    }
+)
 
 
 class StageClosureDrift(RuntimeError):
@@ -105,6 +128,53 @@ def _public_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
         "body": str(entry.get("body") or ""),
         "conditions": entry.get("conditions") or {},
     }
+
+
+def _required_native_evidence(execution: Mapping[str, Any]) -> list[str]:
+    required = ["write_receipt", "readback"]
+    requirement = execution.get("native_requirements") or {}
+    extra_required = (
+        requirement.get("required_evidence")
+        or requirement.get("required")
+        or requirement.get("evidence")
+    )
+    if isinstance(extra_required, list):
+        required.extend(str(item) for item in extra_required)
+    elif isinstance(extra_required, Mapping):
+        required.extend(str(key) for key, value in extra_required.items() if value)
+    elif isinstance(extra_required, bool) and extra_required:
+        required.extend(["measurement_receipt", "resource_release_receipt"])
+    return required
+
+
+def _native_evidence_value_error(
+    key: str,
+    value: object,
+    cell: Mapping[str, Any],
+) -> str | None:
+    if is_digest(value):
+        return None
+    if not isinstance(value, Mapping) or not value:
+        return f"native_write_evidence_invalid:{key}"
+    if not any(is_digest(item) for item in value.values()):
+        return f"native_write_evidence_invalid:{key}"
+    if key == "readback" and value.get("status") != "verified":
+        return f"native_write_evidence_invalid:{key}"
+    if value.get("status") in {
+        "failed",
+        "blocked",
+        "rejected",
+        "unverified",
+        "invalid",
+    }:
+        return f"native_write_evidence_invalid:{key}"
+    for binding_key, expected in (
+        ("update_id", cell.get("produces_update")),
+        ("training_session_id", cell.get("cell_id")),
+    ):
+        if binding_key in value and value.get(binding_key) != expected:
+            return f"native_write_evidence_invalid:{key}"
+    return None
 
 
 def _execution_provenance(
@@ -182,17 +252,36 @@ def _native_access_record(
     return issues, access
 
 
-def _store_digest(path: Path) -> str:
+def _store_digest(path: Path, *, exclude_dir: str | None = None) -> str:
     """Digest persistent run stores excluding the current cell directory."""
     if not path.exists():
         return canonical_digest({})
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError("persistent store must be a real directory")
     files: dict[str, str] = {}
     for root in sorted(path.rglob("*")):
+        relative = root.relative_to(path)
+        if exclude_dir is not None and relative.parts and relative.parts[0] == exclude_dir:
+            if (
+                len(relative.parts) < 2
+                or relative.parts[1] in _CURRENT_CELL_VOLATILE_PATHS
+            ):
+                continue
         if root.is_symlink():
             raise ValueError("persistent store cannot contain symlinks")
         if root.is_file():
-            files[root.relative_to(path).as_posix()] = sha256_bytes(root.read_bytes())
+            files[relative.as_posix()] = sha256_bytes(root.read_bytes())
     return canonical_digest(files)
+
+
+def _persistent_file_digest(path: Path) -> str | None:
+    if path.is_symlink():
+        raise ValueError("persistent run file cannot be a symlink")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError("persistent run path must be a regular file")
+    return sha256_bytes(path.read_bytes())
 
 
 def _directory_digest(path: Path) -> str:
@@ -267,10 +356,38 @@ class EvolutionRunner:
             raise ValueError("run output must be a real directory")
         if existing_dir:
             self._load_existing()
-        else:
-            self.output = self.output
+        manifest_path = self.output / "run_manifest.json"
+        execution_fingerprint = canonical_digest(
+            {
+                "solver_command": self.execution["solver_command"],
+                "fixture_agent": self.execution["fixture_agent"],
+                "native_isolation": bool(self.execution.get("native_isolation")),
+                "solver_sha256": self.execution.get("solver_sha256"),
+                "native_interpreter": self.execution.get("native_interpreter"),
+                "judge_python": self.execution["judge_python"],
+                "provenance_label": self.execution.get("provenance_label"),
+            }
+        )
+        existing_manifest: dict[str, Any] | None = None
+        if manifest_path.exists():
+            existing_manifest = read_json(manifest_path)
+            manifest = existing_manifest
+            if manifest.get("plan_sha256") != self.plan["plan_sha256"]:
+                raise ValueError("existing run directory belongs to a different plan")
+            if manifest.get("execution_fingerprint") != execution_fingerprint:
+                raise ValueError("run execution binding differs from the existing run")
         ledger = self.execution.get("exposure_ledger_path")
-        if ledger is None:
+        if existing_manifest is not None:
+            recorded_ledger = existing_manifest.get("exposure_ledger")
+            if not isinstance(recorded_ledger, str) or not recorded_ledger:
+                raise ValueError("existing run manifest lacks an exposure ledger binding")
+            if ledger is None:
+                ledger = recorded_ledger
+            if Path(str(ledger)).resolve() != Path(recorded_ledger).resolve():
+                raise ValueError(
+                    "exposure ledger path differs from the existing run manifest"
+                )
+        elif ledger is None:
             ledger = self.output / "exposure_ledger.json"
         ledger_path = Path(ledger)
         if not existing_dir and ledger_path != self.output / "exposure_ledger.json":
@@ -294,25 +411,7 @@ class EvolutionRunner:
                 self.plan["exposure"]["screening_id"],
                 self.plan["exposure"]["caps"],
             )
-        manifest_path = self.output / "run_manifest.json"
-        execution_fingerprint = canonical_digest(
-            {
-                "solver_command": self.execution["solver_command"],
-                "fixture_agent": self.execution["fixture_agent"],
-                "native_isolation": bool(self.execution.get("native_isolation")),
-                "solver_sha256": self.execution.get("solver_sha256"),
-                "native_interpreter": self.execution.get("native_interpreter"),
-                "judge_python": self.execution["judge_python"],
-                "provenance_label": self.execution.get("provenance_label"),
-            }
-        )
-        if manifest_path.exists():
-            manifest = read_json(manifest_path)
-            if manifest.get("plan_sha256") != self.plan["plan_sha256"]:
-                raise ValueError("existing run directory belongs to a different plan")
-            if manifest.get("execution_fingerprint") != execution_fingerprint:
-                raise ValueError("run execution binding differs from the existing run")
-        else:
+        if not manifest_path.exists():
             run_manifest = {
                 "schema_version": "mindie-bench/evolution-run/1",
                 "plan_id": self.plan["plan_id"],
@@ -353,6 +452,38 @@ class EvolutionRunner:
         manifest = read_json(manifest_path)
         if manifest.get("plan_sha256") != self.plan["plan_sha256"]:
             raise ValueError("existing run directory belongs to a different plan")
+        self._event_sequences: dict[str, int] = {}
+        events_path = self.events_path
+        if events_path.exists():
+            if events_path.is_symlink() or not events_path.is_file():
+                raise ValueError("run events file is invalid")
+            for line_number, line in enumerate(
+                events_path.read_text(encoding="utf-8").splitlines(), start=1
+            ):
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"invalid run event on line {line_number}"
+                    ) from exc
+                if not isinstance(event, Mapping):
+                    raise ValueError(f"run event on line {line_number} must be an object")
+                sequence = event.get("sequence")
+                if type(sequence) is not int or sequence < 1:
+                    raise ValueError(
+                        f"run event on line {line_number} lacks a positive sequence"
+                    )
+                if event.get("event") == "cell_settled":
+                    cell_id = event.get("cell_id")
+                    if isinstance(cell_id, str) and cell_id:
+                        previous = self._event_sequences.get(cell_id)
+                        if previous is not None and previous != sequence:
+                            raise ValueError(
+                                f"conflicting event sequence for cell {cell_id}"
+                            )
+                        self._event_sequences[cell_id] = sequence
         cells_root = self.output / "cells"
         if cells_root.exists():
             if cells_root.is_symlink() or not cells_root.is_dir():
@@ -379,15 +510,21 @@ class EvolutionRunner:
                     raise ValueError(f"unknown update receipt in run directory: {update_id}")
                 if receipt["plan_sha256"] != self.plan["plan_sha256"]:
                     raise ValueError("update receipt belongs to a different plan")
+                if receipt.get("plan_id") != self.plan["plan_id"]:
+                    raise ValueError("update receipt belongs to a different plan id")
                 expected = update_receipt_digest(receipt)
-                if receipt.get("receipt_digest") and receipt["receipt_digest"] != expected:
+                if receipt.get("receipt_digest") != expected:
                     raise ValueError(f"update receipt digest mismatch: {update_id}")
                 spec = self.update_by_id[update_id]
                 if (
                     receipt.get("parent_role", spec["parent_role"]) != spec["parent_role"]
                     or receipt.get("child_role", spec["child_role"]) != spec["child_role"]
+                    or receipt.get("branch") != spec["branch"]
+                    or receipt.get("training_session_id") != spec["depends_on_cell"]
                 ):
                     raise ValueError(f"update receipt lineage differs from plan: {update_id}")
+                if receipt.get("source") != self.plan["learning_source"]:
+                    raise ValueError(f"update receipt source differs from plan: {update_id}")
                 if update_id in self.updates and self.updates[update_id] != receipt:
                     raise ValueError(f"conflicting update receipts: {update_id}")
                 self.updates[update_id] = receipt
@@ -397,7 +534,7 @@ class EvolutionRunner:
                 child_digest = receipt.get("child_manifest_digest")
                 if not isinstance(snapshot_ref, str) or not is_digest(child_digest):
                     raise VersionManifestDrift("updated receipt lacks a sealed snapshot reference")
-                snapshot_dir = self.output / snapshot_ref
+                snapshot_dir = self._snapshot_path(snapshot_ref)
                 verify_snapshot_reference(
                     snapshot_dir,
                     expected_manifest_digest=child_digest,
@@ -411,42 +548,134 @@ class EvolutionRunner:
                 or closure.get("plan_sha256") != self.plan["plan_sha256"]
             ):
                 raise StageClosureDrift("stage closure belongs to a different plan")
+            if type(closure.get("sequence")) is not int or closure["sequence"] < 1:
+                raise StageClosureDrift("stage closure sequence must be a positive integer")
             self._verify_stage_closure(closure)
             self.stage_closure = closure
+        receipt_sequences: dict[int, str] = {}
+        for cell_id, receipt in self.receipts.items():
+            sequence = receipt.get("run_sequence")
+            if type(sequence) is not int or sequence < 1:
+                raise ValueError(f"existing receipt {cell_id} lacks a valid run_sequence")
+            if sequence in receipt_sequences:
+                raise ValueError(
+                    f"duplicate receipt run_sequence {sequence}: "
+                    f"{receipt_sequences[sequence]} and {cell_id}"
+                )
+            receipt_sequences[sequence] = cell_id
         self.sequence = max(
-            [int(receipt.get("run_sequence") or 0) for receipt in self.receipts.values()]
+            list(receipt_sequences)
             + [int((self.stage_closure or {}).get("sequence") or 0)]
             + [0]
         )
 
+    def _snapshot_path(self, snapshot_ref: object) -> Path:
+        if not isinstance(snapshot_ref, str) or not snapshot_ref:
+            raise VersionManifestDrift("snapshot reference is missing")
+        relative = Path(snapshot_ref)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise VersionManifestDrift("snapshot reference escapes the run directory")
+        resolved = (self.output / relative).resolve()
+        if not resolved.is_relative_to(self.output.resolve()):
+            raise VersionManifestDrift("snapshot reference escapes the run directory")
+        return self.output / relative
+
     def _load_existing_receipt(self, directory: Path, receipt_path: Path) -> None:
         raw = read_json(receipt_path)
-        receipt = EvolutionReceipt.model_validate(raw).model_dump(mode="json")
-        cell_id = receipt["cell_id"]
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"receipt must be an object: {directory.name}")
+        run_sequence = raw.get("run_sequence")
+        if type(run_sequence) is not int or run_sequence < 1:
+            raise ValueError(
+                f"existing receipt {directory.name} lacks a valid run_sequence"
+            )
+        receipt_sha = raw.get("receipt_sha256")
+        if not is_digest(receipt_sha) or receipt_sha != canonical_digest(
+            {key: value for key, value in raw.items() if key != "receipt_sha256"}
+        ):
+            raise ValueError(f"receipt digest mismatch: {directory.name}")
+        receipt_id = raw.get("receipt_id")
+        expected_receipt_id = canonical_digest(
+            {
+                key: value
+                for key, value in raw.items()
+                if key not in {"receipt_sha256", "receipt_id", "completed_at"}
+            }
+        )
+        if not is_digest(receipt_id) or receipt_id != expected_receipt_id:
+            raise ValueError(f"receipt id mismatch: {directory.name}")
+        cell_id = raw.get("cell_id")
         if cell_id != directory.name or cell_id not in self.cell_by_id:
             raise ValueError(f"receipt cell identity mismatch: {directory.name}")
-        if receipt["plan_sha256"] != self.plan["plan_sha256"]:
+        if raw.get("plan_sha256") != self.plan["plan_sha256"]:
             raise ValueError(f"receipt belongs to a different plan: {cell_id}")
         cell = self.cell_by_id[cell_id]
+        task = self.plan["tasks"][cell["task_id"]]
+        marker_path = directory / "attempt_started.json"
+        if marker_path.is_file():
+            if marker_path.is_symlink():
+                raise ValueError(f"attempt marker cannot be a symlink: {cell_id}")
+            marker = read_json(marker_path)
+            if not isinstance(marker, Mapping):
+                raise ValueError(f"attempt marker must be an object: {cell_id}")
+            marker_sequence = marker.get("run_sequence")
+            if type(marker_sequence) is not int or marker_sequence < 1:
+                raise ValueError(f"attempt marker lacks a valid run_sequence: {cell_id}")
+            if marker_sequence != run_sequence:
+                raise ValueError(
+                    f"receipt run_sequence differs from attempt marker: {cell_id}"
+                )
+        elif raw.get("plan_status") == "executed":
+            raise ValueError(
+                f"executed receipt lacks an attempt marker: {cell_id}"
+            )
+        event_sequence = getattr(self, "_event_sequences", {}).get(cell_id)
+        if event_sequence is None:
+            raise ValueError(f"receipt lacks a matching cell_settled event: {cell_id}")
+        if event_sequence != run_sequence:
+            raise ValueError(
+                f"receipt run_sequence differs from run events: {cell_id}"
+            )
         for field, expected in (
+            ("attempt_id", 1),
+            ("phase", cell["phase"]),
+            ("role", cell["role"]),
             ("task_id", cell["task_id"]),
             ("version_role", cell["version_role"]),
+            ("chain_id", cell.get("chain_id")),
+            ("branch", cell.get("branch")),
+            ("pair_id", cell.get("pair_id")),
+            ("family", cell.get("family")),
+            ("domain", cell.get("domain")),
+            ("purpose", cell["purpose"]),
+            ("scoring_scope", cell["scoring_scope"]),
             ("repetition", cell["repetition"]),
             ("input_digest", cell["input_digest"]),
+            ("task_digest", task["task_digest"]),
+            ("judge_digest", task["judge_digest"]),
         ):
-            if receipt.get(field) != expected:
+            if raw.get(field) != expected:
                 raise ValueError(f"existing receipt {cell_id} differs from plan field {field}")
-        if raw.get("receipt_sha256"):
-            expected_digest = canonical_digest(
-                {key: value for key, value in raw.items() if key != "receipt_sha256"}
-            )
-            if raw["receipt_sha256"] != expected_digest:
-                raise ValueError(f"receipt digest mismatch: {cell_id}")
+        if "terminal_status" not in raw or "plan_status" not in raw:
+            raise ValueError(f"existing receipt {cell_id} lacks terminal state")
+        if raw.get("plan_status") not in {"executed", "blocked"}:
+            raise ValueError(f"existing receipt {cell_id} has invalid plan_status")
+        if not isinstance(raw.get("isolation"), Mapping) or not isinstance(
+            raw.get("version_binding"), Mapping
+        ):
+            raise ValueError(f"existing receipt {cell_id} lacks binding or isolation")
+        receipt = EvolutionReceipt.model_validate(raw).model_dump(mode="json")
         if cell_id in self.receipts and self.receipts[cell_id] != receipt:
             raise ValueError(f"duplicate conflicting receipt: {cell_id}")
         self.receipts[cell_id] = receipt
 
     def _verify_stage_closure(self, closure: Mapping[str, Any]) -> None:
+        sequence = closure.get("sequence")
+        if sequence is not None or hasattr(self, "cell_by_id"):
+            if type(sequence) is not int or sequence < 1:
+                raise StageClosureDrift(
+                    "stage closure sequence must be a positive integer"
+                )
         locked = closure.get("versions")
         if not isinstance(locked, Mapping):
             raise StageClosureDrift("stage closure lacks locked versions")
@@ -469,13 +698,28 @@ class EvolutionRunner:
                         if not isinstance(snapshot_ref, str):
                             raise StageClosureDrift("closure version lacks snapshot reference")
                         verify_snapshot_reference(
-                            self.output / snapshot_ref,
+                            self._snapshot_path(snapshot_ref),
                             expected_manifest_digest=digest,
                             expected_version_id=record.get("version_id"),
                         )
+        if closure.get("all_learning_settled") is not True:
+            raise StageClosureDrift("stage closure is not settled")
+        if set(locked) != set(self.plan["chains"]):
+            raise StageClosureDrift("stage closure chains differ from plan")
+        for chain in self.plan["chains"]:
+            chain_roles = locked.get(chain)
+            if not isinstance(chain_roles, Mapping) or set(chain_roles) != {
+                "V0",
+                "V1",
+                "V2_exp",
+                "V2_control",
+            }:
+                raise StageClosureDrift("stage closure roles differ from plan")
         ups = closure.get("updates")
         if not isinstance(ups, Mapping):
             raise StageClosureDrift("stage closure lacks update summary")
+        if set(ups) != set(self.update_by_id):
+            raise StageClosureDrift("stage closure updates differ from plan")
         for update_id, record in ups.items():
             if update_id not in self.update_by_id:
                 raise StageClosureDrift(f"closure references unknown update {update_id}")
@@ -488,6 +732,27 @@ class EvolutionRunner:
                 raise StageClosureDrift(f"closure update status differs: {update_id}")
             if stored.get("child_manifest_digest") != record.get("child_manifest_digest"):
                 raise StageClosureDrift(f"closure child digest differs: {update_id}")
+        receipts = getattr(self, "receipts", None)
+        cell_by_id = getattr(self, "cell_by_id", None)
+        if isinstance(sequence, int) and receipts and cell_by_id:
+            for cell_id, receipt in receipts.items():
+                cell = cell_by_id.get(cell_id)
+                if not isinstance(cell, Mapping):
+                    continue
+                receipt_sequence = receipt.get("run_sequence")
+                if type(receipt_sequence) is not int:
+                    raise StageClosureDrift(
+                        f"receipt lacks a valid run_sequence: {cell_id}"
+                    )
+                phase = cell.get("phase")
+                if phase in LEARNING_PHASES and receipt_sequence > sequence:
+                    raise StageClosureDrift(
+                        "learning receipt occurs after the stage closure sequence"
+                    )
+                if phase in POST_PHASES and receipt_sequence <= sequence:
+                    raise StageClosureDrift(
+                        "post-stage receipt occurs before the stage closure sequence"
+                    )
 
     def _reconcile_existing_updates(self) -> None:
         for cell in self.plan["cells"]:
@@ -533,6 +798,8 @@ class EvolutionRunner:
                         sequence = recorded["run_sequence"]
                 except (OSError, ValueError):
                     pass
+            if sequence is not None:
+                self.sequence = max(self.sequence, sequence)
             receipt = self._blocked_receipt(
                 cell,
                 reason="interrupted_attempt_without_terminal_receipt",
@@ -631,6 +898,7 @@ class EvolutionRunner:
             "branch": cell.get("branch"),
             "pair_id": cell.get("pair_id"),
             "family": cell.get("family"),
+            "domain": cell.get("domain"),
             "purpose": cell["purpose"],
             "scoring_scope": cell["scoring_scope"],
             "repetition": cell["repetition"],
@@ -757,7 +1025,7 @@ class EvolutionRunner:
             if not isinstance(snapshot_ref, str):
                 raise VersionBindingError("updated receipt lacks snapshot reference")
             snapshot = verify_snapshot_reference(
-                self.output / snapshot_ref,
+                self._snapshot_path(snapshot_ref),
                 expected_manifest_digest=expected_digest,
                 expected_version_id=update.get("child_version_id"),
             )
@@ -821,7 +1089,7 @@ class EvolutionRunner:
         snapshot_ref = update.get("snapshot_ref")
         if not isinstance(snapshot_ref, str):
             return None
-        snapshot = read_knowledge_snapshot(self.output / snapshot_ref)
+        snapshot = read_knowledge_snapshot(self._snapshot_path(snapshot_ref))
         target = identity or update.get("experience_identity")
         for entry in snapshot["entries"]:
             if entry.get("identity") == target:
@@ -832,7 +1100,7 @@ class EvolutionRunner:
         update = self.updates.get(update_id)
         if not update or update.get("status") != "updated":
             raise VersionBindingError(f"update {update_id} is not available")
-        snapshot = read_knowledge_snapshot(self.output / update["snapshot_ref"])
+        snapshot = read_knowledge_snapshot(self._snapshot_path(update["snapshot_ref"]))
         return [dict(item) for item in snapshot["entries"]]
 
     def _diagnostic_context(
@@ -906,7 +1174,7 @@ class EvolutionRunner:
         return [dict(item) for item in base_entries], None, None
 
     def _persistent_snapshot(self, excluded_cell: str) -> str:
-        stores = {}
+        stores: dict[str, Any] = {}
         for name in ("updates", "versions", "exchange"):
             path = self.output / name
             if name == "exchange" and path.exists():
@@ -916,6 +1184,24 @@ class EvolutionRunner:
                 )
             else:
                 stores[name] = _store_digest(path)
+        stores["cells"] = _store_digest(
+            self.output / "cells", exclude_dir=excluded_cell
+        )
+        for filename in (
+            "run_manifest.json",
+            "stage_closure.json",
+            "exposure_ledger.json",
+        ):
+            stores[filename] = _persistent_file_digest(self.output / filename)
+        execution = getattr(self, "execution", {}) or {}
+        ledger_raw = execution.get("exposure_ledger_path")
+        if ledger_raw is not None:
+            ledger_path = Path(ledger_raw)
+            default_ledger = self.output / "exposure_ledger.json"
+            if ledger_path.resolve() != default_ledger.resolve():
+                stores["external_exposure_ledger"] = _persistent_file_digest(
+                    ledger_path
+                )
         stores["excluded_cell"] = excluded_cell
         return canonical_digest(stores)
 
@@ -1427,6 +1713,7 @@ class EvolutionRunner:
                 judge_cost=judge_cost,
                 evidence_sha256=evidence_digest,
                 version_digest=str(version["manifest_digest"]),
+                execution=self.execution,
             )
         except Exception as exc:  # preserve business verdict; record auxiliary warning
             self.warnings.append(f"{cell['cell_id']}:exchange:{type(exc).__name__}:{exc}")
@@ -1716,7 +2003,7 @@ class EvolutionRunner:
                 parent_entries = []
             else:
                 snapshot = verify_snapshot_reference(
-                    self.output / parent_update["snapshot_ref"],
+                    self._snapshot_path(parent_update["snapshot_ref"]),
                     expected_manifest_digest=parent_update["child_manifest_digest"],
                     expected_version_id=parent_update.get("child_version_id"),
                 )
@@ -1752,6 +2039,10 @@ class EvolutionRunner:
             "task_cost": dict(receipt.get("cost") or {}),
             "attempt_count": 1,
         }
+        if update_spec.get("chain_id") is not None:
+            base_receipt["chain_id"] = update_spec["chain_id"]
+        if update_spec.get("pair_id") is not None:
+            base_receipt["pair_id"] = update_spec["pair_id"]
         mutable = list(update_spec.get("authorized_scope") or self.plan["mutable_components"])
         receipt_plan_status = receipt.get("plan_status")
         terminal = receipt.get("terminal_status")
@@ -1874,7 +2165,7 @@ class EvolutionRunner:
                 return self._store_update(base_receipt)
             material = found_material
             material_source = material.get("source")
-            if material_source is not None and material_source != source:
+            if material_source != source:
                 base_receipt.update(
                     {
                         "status": "blocked",
@@ -1910,7 +2201,7 @@ class EvolutionRunner:
                     }
                 )
                 return self._store_update(base_receipt)
-            evidence_status = self._validate_native_evidence(material, source)
+            evidence_status = self._validate_native_evidence(material, source, cell)
             if evidence_status is not None:
                 base_receipt.update(
                     {
@@ -2221,27 +2512,34 @@ class EvolutionRunner:
         return None
 
     def _validate_native_evidence(
-        self, material: Mapping[str, Any], source: str
+        self,
+        material: Mapping[str, Any],
+        source: str,
+        cell: Mapping[str, Any],
     ) -> str | None:
+        material_source = material.get("source")
+        if material_source != source:
+            return f"update_source_mismatch:{material_source}!={source}"
         evidence = material.get("evidence")
         if not isinstance(evidence, Mapping) or not evidence:
             return "native_write_evidence_missing"
-        required = ["write_receipt", "readback"]
-        requirement = self.execution.get("native_requirements") or {}
-        extra_required = (
-            requirement.get("required_evidence")
-            or requirement.get("required")
-            or requirement.get("evidence")
-        )
-        if isinstance(extra_required, list):
-            required.extend(str(item) for item in extra_required)
-        elif isinstance(extra_required, Mapping):
-            required.extend(str(key) for key, value in extra_required.items() if value)
-        elif isinstance(extra_required, bool) and extra_required:
-            required.extend(["measurement_receipt", "resource_release_receipt"])
-        for key in required:
+        for key in _required_native_evidence(self.execution):
             if key not in evidence or not evidence[key]:
                 return f"native_write_evidence_missing:{key}"
+            value_error = _native_evidence_value_error(key, evidence[key], cell)
+            if value_error is not None:
+                return value_error
+        expected_update_id = cell.get("produces_update")
+        material_update_id = material.get("update_id")
+        if not isinstance(material_update_id, str) or not material_update_id:
+            return "native_update_identity_missing:update_id"
+        if expected_update_id is None or material_update_id != expected_update_id:
+            return "native_update_identity_mismatch"
+        material_session_id = material.get("training_session_id")
+        if not isinstance(material_session_id, str) or not material_session_id:
+            return "native_update_identity_missing:training_session_id"
+        if material_session_id != cell.get("cell_id"):
+            return "native_update_identity_mismatch"
         if source == "human" and not material.get("human_author"):
             return "human_source_author_missing"
         return None

@@ -1112,8 +1112,22 @@ def build_exchange_manifest(
 
 
 def runtime_environment_digest(
-    plan: Mapping[str, Any], task_binding: Mapping[str, Any]
+    plan: Mapping[str, Any],
+    task_binding: Mapping[str, Any],
+    execution: Mapping[str, Any] | None = None,
 ) -> str:
+    execution_binding = {
+        key: (execution or {}).get(key)
+        for key in (
+            "fixture_agent",
+            "native_isolation",
+            "solver_sha256",
+            "native_interpreter",
+            "judge_python",
+            "provenance_label",
+            "solver_command",
+        )
+    }
     return canonical_digest(
         {
             "plan_sha256": plan["plan_sha256"],
@@ -1121,6 +1135,7 @@ def runtime_environment_digest(
             "judge_digest": task_binding["judge_digest"],
             "host": plan.get("host"),
             "evidence_kind": plan.get("evidence_kind"),
+            "execution": execution_binding,
         }
     )
 
@@ -1140,6 +1155,7 @@ def persist_exchange_artifacts(
     judge_cost: Mapping[str, float | int] | None,
     evidence_sha256: str,
     version_digest: str,
+    execution: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write and validate submission/report documents for one attempted cell."""
     case: CaseSpec = exchange["cases"][task_id]
@@ -1159,7 +1175,9 @@ def persist_exchange_artifacts(
         ),
         attempt_id=1,
         version_id=version_digest,
-        environment_digest=runtime_environment_digest(plan, task_binding),
+        environment_digest=runtime_environment_digest(
+            plan, task_binding, execution=execution
+        ),
         case_digest=case_digest(case),
         source_digest=case.source_digest,
         status=adapter_status,  # type: ignore[arg-type]

@@ -125,3 +125,16 @@ def test_service90_is_development_only_not_formal_acceptance():
     )
     source = (TASK / "SOURCE.md").read_text(encoding="utf-8")
     assert "not in" in source and "acceptance.toml" in source
+
+
+def test_service90_malformed_queue_is_rejected_without_crashing():
+    judge = load("judge")
+    case = judge["cases"]()[0]
+    malformed = {
+        "pool": case["pool"],
+        "queue": [case["queue"][0], 1],
+        "requests": case["requests"],
+    }
+    prediction = {"queue": malformed["queue"], "writes": []}
+    assert judge["verify"](malformed, prediction) is False
+    assert judge["verify"](malformed, None) is True

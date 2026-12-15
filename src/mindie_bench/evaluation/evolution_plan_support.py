@@ -93,6 +93,15 @@ def get_alias(data: Mapping[str, Any], names: Sequence[str], default: Any = None
     return default
 
 
+def diagnostic_enabled(value: object) -> bool:
+    """Return whether one diagnostics entry is enabled."""
+    if isinstance(value, Mapping):
+        if not value:
+            return False
+        return bool(value.get("enabled", True))
+    return bool(value)
+
+
 def canonical_purpose(value: object, default: str = "development") -> str:
     """Normalise a study purpose label."""
     text = str(value or default).strip().lower()
@@ -605,7 +614,7 @@ def normalize_scoring(
             raise PlanValidationError(
                 "declared scoring family has no planned comparison task: " + ", ".join(missing)
             )
-    thresholds = {
+    thresholds: dict[str, Any] = {
         "min_gain": float(
             _first_number(
                 [
@@ -623,11 +632,21 @@ def normalize_scoring(
         "min_strategy_gain": float(
             get_alias(scoring_raw, ("min_strategy_gain",), 0.0)
         ),
-        "non_inferiority": get_alias(scoring_raw, ("non_inferiority",)),
+        "non_inferiority": None,
         "confidence": float(get_alias(scoring_raw, ("confidence",), 0.95)),
         "coverage_required": float(get_alias(scoring_raw, ("coverage_required",), 1.0)),
         "claim_mode": str(get_alias(scoring_raw, ("claim_mode",), "standard")),
     }
+    non_inferiority_raw = get_alias(scoring_raw, ("non_inferiority",))
+    if non_inferiority_raw is not None:
+        if isinstance(non_inferiority_raw, bool) or not isinstance(
+            non_inferiority_raw, (int, float)
+        ):
+            raise PlanValidationError("scoring.non_inferiority must be a numeric bound")
+        non_inferiority = float(non_inferiority_raw)
+        if not math.isfinite(non_inferiority) or non_inferiority < 0:
+            raise PlanValidationError("scoring.non_inferiority must be nonnegative and finite")
+        thresholds["non_inferiority"] = non_inferiority
     for name in ("min_gain", "min_si_gain", "min_e2e_gain", "min_rsi_gain", "min_strategy_gain"):
         value = thresholds[name]
         if not math.isfinite(value) or value < 0:
@@ -641,10 +660,20 @@ def normalize_scoring(
     for task_id in tasks:
         if task_id not in hints and tasks[task_id].get("scoring_family"):
             hints[task_id] = str(tasks[task_id]["scoring_family"])
+    calibration_raw = get_alias(
+        scoring_raw, ("interval_calibrated", "calibrated", "calibration")
+    )
+    if isinstance(calibration_raw, Mapping):
+        calibration_raw = calibration_raw.get("calibrated")
+    if calibration_raw is not None and not isinstance(calibration_raw, bool):
+        raise PlanValidationError(
+            "scoring.interval_calibrated must be a boolean or calibration object"
+        )
     return {
         "families": dict(sorted(weights.items())),
         "task_families": dict(sorted(hints.items())),
         "thresholds": thresholds,
+        "interval_calibrated": True if calibration_raw is None else calibration_raw,
         "primary_metric": get_alias(
             scoring_raw, ("primary_metric",), config.get("primary_metric")
         ),
@@ -1224,6 +1253,10 @@ def normalize_versions(
             generated = generated_default and raw_manifest is None
         if spec.get("frozen") is True:
             generated = False
+        if study_kind in {"si", "rsi"} and generated_default and not generated:
+            raise PlanValidationError(
+                f"{study_kind} learning version {role} must be generated from an update receipt"
+            )
         mutable = get_alias(spec, ("mutable_components", "mutable"), plan_mutable)
         if not isinstance(mutable, list) or not all(
             isinstance(item, str) and item for item in mutable
@@ -1471,11 +1504,11 @@ def normalize_diagnostics(
             if enabled_set & names:
                 config[key] = True
     flags = {
-        "same_version_rerun": bool(
+        "same_version_rerun": diagnostic_enabled(
             get_alias(config, ("same_version_rerun", "rerun", "same_version"), False)
         ),
-        "direct_auto": bool(get_alias(config, ("direct_auto", "auto_direct"), False)),
-        "direct_human": bool(get_alias(config, ("direct_human", "human_direct"), False)),
+        "direct_auto": diagnostic_enabled(get_alias(config, ("direct_auto", "auto_direct"), False)),
+        "direct_human": diagnostic_enabled(get_alias(config, ("direct_human", "human_direct"), False)),
     }
     human_raw = get_alias(config, ("human_experience", "human_experiences"), {})
     human: dict[str, dict[str, Any]] = {}
@@ -1494,7 +1527,7 @@ def normalize_diagnostics(
         raise PlanValidationError("human_experience must be a string or object")
     swap_raw = get_alias(config, ("experience_swap", "swap"), False)
     swap_config = dict(swap_raw) if isinstance(swap_raw, Mapping) else {}
-    swap_enabled = bool(swap_raw)
+    swap_enabled = diagnostic_enabled(swap_raw)
     swap_tasks = get_alias(
         swap_config if swap_config else {},
         ("tasks", "task_ids", "diagnostic_tasks"),
@@ -1511,7 +1544,7 @@ def normalize_diagnostics(
         raise PlanValidationError("experience_swap receivers must be a nonempty list")
     strategy_raw = get_alias(config, ("learning_strategy", "strategy"), False)
     strategy_config = dict(strategy_raw) if isinstance(strategy_raw, Mapping) else {}
-    strategy_enabled = bool(strategy_raw)
+    strategy_enabled = diagnostic_enabled(strategy_raw)
     strategy_tasks = get_alias(
         strategy_config if strategy_config else {},
         ("tasks", "task_ids", "diagnostic_tasks"),

@@ -71,6 +71,11 @@ def _load(path: Path) -> dict[str, Any]:
         or not isinstance(document.get("groups"), dict)
     ):
         raise ValueError("invalid exposure ledger")
+    expected_digest = canonical_digest(
+        {key: value for key, value in document.items() if key != "ledger_digest"}
+    )
+    if document.get("ledger_digest") != expected_digest:
+        raise ValueError("invalid exposure ledger digest")
     for group, record in document["groups"].items():
         if (
             not isinstance(group, str)
@@ -116,15 +121,17 @@ def _normalize_caps(caps: Mapping[str, int]) -> dict[str, int]:
 
 
 def _already_reserved(document: dict[str, Any], screening_id: str, caps: Mapping[str, int]) -> bool:
-    present = [
-        screening_id in document["groups"].get(group, {}).get("screenings", [])
-        for group in caps
-    ]
-    if any(present) and not all(present):
+    expected_groups = set(caps)
+    reserved_groups = {
+        group
+        for group, record in document["groups"].items()
+        if screening_id in record.get("screenings", [])
+    }
+    if reserved_groups and reserved_groups != expected_groups:
         raise ExposureConflictError(
             "screening ID is already reserved for a different source group set"
         )
-    return all(present)
+    return bool(reserved_groups)
 
 
 def validate_exposure(
@@ -141,7 +148,9 @@ def validate_exposure(
     if path is not None and path.exists():
         with _locked(path):
             document = _load(path)
-            return _validate_document(document, screening_id, normalized)
+            return _validate_document(
+                document, screening_id, normalized, prior_usage=prior
+            )
     remaining: dict[str, int] = {}
     for group, cap in normalized.items():
         used = prior.get(group, 0)
@@ -165,7 +174,12 @@ def _validate_document(
     document: dict[str, Any],
     screening_id: str,
     caps: Mapping[str, int],
+    *,
+    prior_usage: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
+    prior = dict(prior_usage or {})
+    if any(value < 0 for value in prior.values()):
+        raise ValueError("prior exposure usage cannot be negative")
     for group, cap in caps.items():
         record = document["groups"].get(group)
         if record is not None and record["cap"] != cap:
@@ -188,9 +202,9 @@ def _validate_document(
     for group, cap in caps.items():
         record = document["groups"].get(group)
         if record is not None:
-            used = len(record["screenings"])
+            used = len(record["screenings"]) + prior.get(group, 0)
         else:
-            used = 0
+            used = prior.get(group, 0)
         if used >= cap:
             raise ExposureLimitError(
                 f"source group {group!r} is exhausted: {used}/{cap} exposures already used"

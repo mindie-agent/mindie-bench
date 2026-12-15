@@ -267,20 +267,65 @@ def test_agent_native_evidence_and_source_mix_counterexample(tmp_path: Path) -> 
                         "source": "controlled_injection",
                         "status": "updated",
                         "experience": experience,
-                        "evidence": {"write_receipt": "w", "readback": "r"},
+                        "evidence": {
+                            "write_receipt": "a" * 64,
+                            "readback": "b" * 64,
+                        },
                     }
                 }
             },
             "update_source_mismatch",
+        ),
+        "missing_source": (
+            {
+                "native_updates": {
+                    update_id: {
+                        "status": "updated",
+                        "experience": experience,
+                        "evidence": {
+                            "write_receipt": "a" * 64,
+                            "readback": "b" * 64,
+                            "measurement_receipt": "c" * 64,
+                            "resource_release_receipt": "d" * 64,
+                        },
+                    }
+                }
+            },
+            "update_source_mismatch",
+        ),
+        "unproven_string_evidence": (
+            {
+                "native_updates": {
+                    update_id: {
+                        "source": "agent_native",
+                        "update_id": update_id,
+                        "training_session_id": plan["updates"][0]["depends_on_cell"],
+                        "status": "updated",
+                        "experience": experience,
+                        "evidence": {
+                            "write_receipt": "w",
+                            "readback": "r",
+                            "measurement_receipt": "m",
+                            "resource_release_receipt": "x",
+                        },
+                    }
+                }
+            },
+            "native_write_evidence_invalid",
         ),
         "missing_evidence": (
             {
                 "native_updates": {
                     update_id: {
                         "source": "agent_native",
+                        "update_id": update_id,
+                        "training_session_id": plan["updates"][0]["depends_on_cell"],
                         "status": "updated",
                         "experience": experience,
-                        "evidence": {"write_receipt": "w", "readback": "r"},
+                        "evidence": {
+                            "write_receipt": "a" * 64,
+                            "readback": "b" * 64,
+                        },
                     }
                 }
             },
@@ -291,13 +336,15 @@ def test_agent_native_evidence_and_source_mix_counterexample(tmp_path: Path) -> 
                 "native_updates": {
                     update_id: {
                         "source": "agent_native",
+                        "update_id": update_id,
+                        "training_session_id": plan["updates"][0]["depends_on_cell"],
                         "status": "updated",
                         "experience": experience,
                         "evidence": {
-                            "write_receipt": "w",
-                            "readback": "r",
-                            "measurement_receipt": "m",
-                            "resource_release_receipt": "x",
+                            "write_receipt": "a" * 64,
+                            "readback": {"status": "verified", "digest": "b" * 64},
+                            "measurement_receipt": "c" * 64,
+                            "resource_release_receipt": "d" * 64,
                         },
                     }
                 }

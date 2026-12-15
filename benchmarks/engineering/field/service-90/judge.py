@@ -21,12 +21,17 @@ def _possible(payload):
         return False
     requests = payload.get("requests")
     queue = payload.get("queue")
-    if not isinstance(requests, list) or not requests or not isinstance(queue, list):
+    if (
+        not isinstance(requests, list)
+        or not requests
+        or not isinstance(queue, list)
+        or not all(isinstance(item, str) and item for item in queue)
+    ):
         return False
     ids = [row.get("request_id") for row in requests if isinstance(row, dict)]
     if len(ids) != len(requests) or any(not isinstance(item, str) or not item for item in ids):
         return False
-    if len(set(ids)) != len(ids) or sorted(queue) != sorted(ids):
+    if len(set(ids)) != len(ids) or len(set(queue)) != len(queue) or set(queue) != set(ids):
         return False
     for row in requests:
         q, kv, blocks = row.get("q"), row.get("kv"), row.get("blocks")
@@ -232,7 +237,7 @@ def cases():
 
 
 def _trace(seed):
-    rng = Random(seed)
+    rng = Random(seed)  # noqa: S311  # nosec B311 - deterministic fixture input generation
     block_size = rng.choice((4, 8, 16, 32))
     columns = rng.randint(2, 4)
     num_blocks = rng.randint(columns + 3, columns + 14)

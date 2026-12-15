@@ -11,7 +11,6 @@ import pytest
 from mindie_bench.evaluation.evolution_plan import build_evolution_plan
 from mindie_bench.evaluation.evolution_protocol import (
     ExperienceStore,
-    canonical_digest,
     learning_input_digest,
     normalize_experience,
     record_update_receipt,
@@ -60,117 +59,12 @@ def update_for_plan(plan, *, chain=None, child_role="V1"):
     return matches[0]
 
 
-def update_receipt(plan, update, *, status="updated", source=None, child_digest=None, reason=None):
-    child = child_digest or canonical_digest(
-        {"plan": plan["plan_sha256"], "update": update["update_id"], "status": status}
-    )
-    receipt = {
-        "plan_sha256": plan["plan_sha256"],
-        "plan_id": plan["plan_id"],
-        "branch": update["branch"],
-        "update_id": update["update_id"],
-        "parent_role": update["parent_role"],
-        "child_role": update["child_role"],
-        "parent_version_id": update["parent_version_id"],
-        "parent_manifest_digest": canonical_digest({"parent": update["parent_role"]}),
-        "child_version_id": f"{update['parent_version_id']}+{update['update_id']}",
-        "child_manifest_digest": child if status == "updated" else None,
-        "source": source or plan["learning_source"],
-        "status": status,
-        "reason": reason,
-        "training_session_id": update["depends_on_cell"],
-        "changes": [{"component": "knowledge_append"}] if status == "updated" else [],
-        "readback": {"status": "verified" if status == "updated" else "not_run"},
-        "experience_identity": canonical_digest({"exp": update["update_id"]})
-        if status == "updated"
-        else None,
-        "task_cost": {},
-        "learning_cost": {
-            "wall_seconds": 1.0,
-            "card_seconds": 0.0,
-            "tokens": 10,
-            "metering_complete": True,
-            "observed_lower_bound": False,
-        },
-        "attempt_count": 1,
-    }
-    return receipt
-
-
-def cell_receipt(
-    plan,
-    cell,
-    *,
-    terminal="completed_pass",
-    binding=None,
-    plan_status="executed",
-    isolation="valid",
-    cost=None,
-    metrics=None,
-    reconfirmed=False,
-    blocked_reason=None,
-):
-    version = plan["versions"][cell["version_role"]]
-    receipt = {
-        "plan_sha256": plan["plan_sha256"],
-        "cell_id": cell["cell_id"],
-        "attempt_id": 1,
-        "phase": cell["phase"],
-        "role": cell["role"],
-        "version_role": cell["version_role"],
-        "task_id": cell["task_id"],
-        "chain_id": cell.get("chain_id"),
-        "branch": cell.get("branch"),
-        "pair_id": cell.get("pair_id"),
-        "family": cell.get("family"),
-        "repetition": cell["repetition"],
-        "input_digest": cell["input_digest"],
-        "terminal_status": None if plan_status == "blocked" else terminal,
-        "plan_status": plan_status,
-        "blocked_reason": blocked_reason,
-        "isolation_status": isolation,
-        "version_binding": binding
-        or {
-            "matched": True,
-            "loaded_manifest_digest": version.get("manifest_digest"),
-            "planned_manifest_digest": version.get("manifest_digest"),
-        },
-        "cost": cost
-        or {
-            "wall_seconds": 1.0,
-            "card_seconds": 0.0,
-            "tokens": 10,
-            "input_tokens": 4,
-            "output_tokens": 6,
-            "cost_usd": 0.0,
-            "metering_complete": True,
-            "observed_lower_bound": False,
-        },
-        "metrics": metrics or {},
-        "reconfirmed": reconfirmed,
-    }
-    if cell["phase"] == "rsi_eval":
-        receipt["blind_stage_closed"] = True
-    return receipt
-
-
-def generated_binding(update, update_r):
-    return {
-        "matched": True,
-        "generated": True,
-        "update_id": update["update_id"],
-        "version_id": update_r["child_version_id"],
-        "loaded_manifest_digest": update_r["child_manifest_digest"],
-    }
-
-
-def frozen_binding(plan, cell):
-    version = plan["versions"][cell["version_role"]]
-    return {
-        "matched": True,
-        "loaded_manifest_digest": version.get("manifest_digest"),
-        "planned_manifest_digest": version.get("manifest_digest"),
-    }
+from evolution_test_support import (  # noqa: E402
+    cell_receipt,
+    frozen_binding,
+    generated_binding,
+    update_receipt,
+)
 
 
 def test_si_learning_blocked_e2e_negative_counterexample(tmp_path: Path):
@@ -499,6 +393,16 @@ def test_rsi_direction_counterexamples_and_strategy_delay(tmp_path: Path):
         update_by_role[update["child_role"]] = (update, update_r)
     receipts = []
     for cell in plan["cells"]:
+        if cell["phase"] not in {"rsi_d1", "rsi_d2"}:
+            continue
+        role = cell["version_role"]
+        binding = (
+            frozen_binding(plan, cell)
+            if role == "V0"
+            else generated_binding(*update_by_role[role])
+        )
+        receipts.append(cell_receipt(plan, cell, terminal="completed_pass", binding=binding))
+    for cell in plan["cells"]:
         if cell["phase"] != "rsi_eval":
             continue
         rep = cell["repetition"]
@@ -518,9 +422,16 @@ def test_rsi_direction_counterexamples_and_strategy_delay(tmp_path: Path):
     assert rsi["delta_0"] == pytest.approx(0.10)
     assert rsi["delta_rsi"] == pytest.approx(0.15)
     assert rsi["direction_condition_met"] is False
-    assert rsi["strategy_criterion_met"] is True
+    assert rsi["threshold_condition_met"] is False
+    assert rsi["strategy_gain_condition_met"] is False
+    assert rsi["strategy_criterion_met"] is False
     assert rsi["standard_conditions_met"] is False
+    assert rsi["capability_improvement_supported"] is False
     assert rsi["complete_chains"] == 1 and rsi["complete_quartets"] == 20
+    interval = rsi["delta_rsi_interval"]
+    assert interval["observed"] == pytest.approx(0.15)
+    assert interval["lower"] is None
+    assert interval["upper"] is None
 
 
 def test_rsi_experience_swap_and_experience_complement_counterexample(tmp_path: Path):
@@ -582,6 +493,16 @@ def test_rsi_experience_swap_and_experience_complement_counterexample(tmp_path: 
                 else generated_binding(*update_by_role[role])
             )
             receipts.append(cell_receipt(plan, cell, terminal=terminal, binding=binding))
+        elif cell["phase"] in {"rsi_d1", "rsi_d2"}:
+            role = cell["version_role"]
+            binding = (
+                frozen_binding(plan, cell)
+                if role == "V0"
+                else generated_binding(*update_by_role[role])
+            )
+            receipts.append(
+                cell_receipt(plan, cell, terminal="completed_pass", binding=binding)
+            )
         elif cell["phase"] == "rsi_diagnostic":
             intervention = cell["intervention"]
             key = (intervention["receiver"], intervention["variant"])
@@ -658,6 +579,26 @@ def test_rsi_incomplete_missing_version_null_and_revocation(tmp_path: Path):
         update_by_role[update["child_role"]] = (update, update_r)
     receipts = []
     for cell in plan["cells"]:
+        if cell["phase"] in {"rsi_d1", "rsi_d2"}:
+            role = cell["version_role"]
+            binding = (
+                frozen_binding(plan, cell)
+                if role == "V0"
+                else generated_binding(*update_by_role[role])
+            )
+            receipts.append(
+                cell_receipt(
+                    plan,
+                    cell,
+                    terminal=(
+                        "completed_fail"
+                        if cell["role"] == "learn_d2_exp"
+                        else "completed_pass"
+                    ),
+                    binding=binding,
+                )
+            )
+            continue
         if cell["phase"] != "rsi_eval":
             continue
         role = cell["version_role"]

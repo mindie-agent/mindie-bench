@@ -11,14 +11,17 @@ never alter main scores; private paths and seeds are stripped from Markdown.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from mindie_bench.evaluation.evolution_plan import load_plan, verify_plan_digest
 from mindie_bench.evaluation.evolution_protocol import (
+    STAGE_CLOSURE_SCHEMA,
     STUDY_REPORT_SCHEMA,
     now_utc,
 )
@@ -60,7 +63,8 @@ def compute_si(
             {str(row.get("family") or "default") for row in pairs} or {"default"}
         )
         weights = {family: 1.0 / len(observed) for family in observed}
-    return _compute_si_metrics(pairs, families=weights)
+    result: dict[str, Any] = _compute_si_metrics(pairs, families=weights)
+    return result
 
 
 def compute_rsi(
@@ -75,7 +79,8 @@ def compute_rsi(
             {str(row.get("family") or "default") for row in quartets} or {"default"}
         )
         weights = {family: 1.0 / len(observed) for family in observed}
-    return _compute_rsi_metrics(quartets, families=weights)
+    result: dict[str, Any] = _compute_rsi_metrics(quartets, families=weights)
+    return result
 
 
 def compute_retention(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[str, Any]:
@@ -86,6 +91,561 @@ def compute_retention(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> d
 def compute_growth(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[str, Any]:
     """Alias for product growth evaluation over qualified evidence."""
     return evaluate_growth(plan, evidence)
+
+
+_BOOTSTRAP_RESAMPLES = 1000
+
+
+def _finite_number(value: object) -> bool:
+    """Return whether ``value`` is a finite real number, excluding booleans."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _plan_tasks(plan: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return the plan's task mapping when it is an object."""
+    raw = plan.get("tasks") or {}
+    return raw if isinstance(raw, Mapping) else {}
+
+
+def _source_records_by_id(plan: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """Index normalized source records by source identifier."""
+    result: dict[str, Mapping[str, Any]] = {}
+    sources_raw = plan.get("sources") or []
+    if not isinstance(sources_raw, Sequence):
+        return result
+    for record in sources_raw:
+        if isinstance(record, Mapping) and isinstance(record.get("source_id"), str):
+            result[str(record["source_id"])] = record
+    return result
+
+
+def _lineage_find(parent: dict[str, str], item: str) -> str:
+    """Find the deterministic root of one lineage union-find node."""
+    parent.setdefault(item, item)
+    root = item
+    while parent[root] != root:
+        root = parent[root]
+    while parent[item] != item:
+        next_item = parent[item]
+        parent[item] = root
+        item = next_item
+    return root
+
+
+def _lineage_union(parent: dict[str, str], left: str, right: str) -> None:
+    """Merge two lineage components with a stable root selection."""
+    left_root = _lineage_find(parent, left)
+    right_root = _lineage_find(parent, right)
+    if left_root == right_root:
+        return
+    if left_root < right_root:
+        parent[right_root] = left_root
+    else:
+        parent[left_root] = right_root
+
+
+def _lineage_union_all(parent: dict[str, str], items: Sequence[str]) -> None:
+    """Merge all items in one lineage group."""
+    if len(items) < 2:
+        return
+    anchor = items[0]
+    for item in items[1:]:
+        _lineage_union(parent, anchor, item)
+
+
+def _linked_tasks_by_source(
+    tasks: Mapping[str, Any],
+    task_ids: Sequence[str],
+    sources: Mapping[str, Mapping[str, Any]],
+) -> dict[str, list[str]]:
+    """Map each source record to the plan tasks bound to it."""
+    linked: dict[str, list[str]] = {source_id: [] for source_id in sources}
+    for task_id in task_ids:
+        task = tasks.get(task_id)
+        if isinstance(task, Mapping):
+            source_id = task.get("source_group")
+            if isinstance(source_id, str) and source_id in linked:
+                linked[source_id].append(task_id)
+    for source_id, record in sources.items():
+        for task_id in record.get("task_ids") or []:
+            if (
+                isinstance(task_id, str)
+                and task_id in tasks
+                and task_id not in linked[source_id]
+            ):
+                linked[source_id].append(task_id)
+    return linked
+
+
+def _task_field_groups(
+    tasks: Mapping[str, Any], task_ids: Sequence[str], field: str
+) -> list[list[str]]:
+    """Group task identifiers sharing one semantic metadata field."""
+    grouped: dict[str, list[str]] = {}
+    for task_id in task_ids:
+        task = tasks.get(task_id)
+        if not isinstance(task, Mapping):
+            continue
+        value = task.get(field)
+        if isinstance(value, str) and value:
+            grouped.setdefault(value, []).append(task_id)
+    return list(grouped.values())
+
+
+def _source_field_groups(
+    sources: Mapping[str, Mapping[str, Any]],
+    linked: Mapping[str, list[str]],
+    field: str,
+) -> list[list[str]]:
+    """Group linked tasks sharing one source-record metadata field."""
+    grouped: dict[str, list[str]] = {}
+    for source_id, record in sources.items():
+        value = record.get(field)
+        if isinstance(value, str) and value:
+            grouped.setdefault(value, []).extend(linked.get(source_id, []))
+    return [sorted(set(members)) for members in grouped.values()]
+
+
+def _source_related_groups(
+    sources: Mapping[str, Mapping[str, Any]],
+    linked: Mapping[str, list[str]],
+) -> list[list[str]]:
+    """Group linked tasks joined by related-asset edges."""
+    groups: list[list[str]] = []
+    for source_id, record in sources.items():
+        for related in record.get("related_asset_ids") or []:
+            if isinstance(related, str) and related in sources:
+                members = linked.get(source_id, []) + linked.get(related, [])
+                groups.append(sorted(set(members)))
+    return groups
+
+
+def _si_pair_task_groups(
+    plan: Mapping[str, Any], tasks: Mapping[str, Any]
+) -> list[list[str]]:
+    """Group SI pair base/near/self tasks as one shared learning lineage."""
+    groups: list[list[str]] = []
+    for pair in plan.get("pairs") or []:
+        if not isinstance(pair, Mapping):
+            continue
+        members = [
+            str(pair[key])
+            for key in ("base_task", "near_task", "self_task")
+            if isinstance(pair.get(key), str) and pair.get(key) in tasks
+        ]
+        groups.append(list(dict.fromkeys(members)))
+    return groups
+
+
+def _source_lineage_roots(
+    plan: Mapping[str, Any], *, kind: str
+) -> dict[str, str]:
+    """Group tasks that share source lineage, related assets or learning lineage."""
+    tasks = _plan_tasks(plan)
+    task_ids = sorted(str(item) for item in tasks)
+    parent = {task_id: task_id for task_id in task_ids}
+    sources = _source_records_by_id(plan)
+    linked = _linked_tasks_by_source(tasks, task_ids, sources)
+    groups: list[Sequence[str]] = [
+        linked.get(source_id, []) for source_id in sorted(sources)
+    ]
+    for field in ("task_family", "content_sha256", "media_source_id"):
+        groups.extend(_source_field_groups(sources, linked, field))
+    groups.extend(_source_related_groups(sources, linked))
+    for field in (
+        "source_group",
+        "source_family_id",
+        "task_digest",
+        "public_digest",
+        "provenance_digest",
+    ):
+        groups.extend(_task_field_groups(tasks, task_ids, field))
+    if kind == "si":
+        groups.extend(_si_pair_task_groups(plan, tasks))
+    for members in groups:
+        _lineage_union_all(parent, members)
+    return {task_id: _lineage_find(parent, task_id) for task_id in task_ids}
+
+
+def _task_source_records_valid(
+    tasks: Mapping[str, Any],
+    task_ids: set[str],
+    source_by_id: Mapping[str, Mapping[str, Any]],
+) -> tuple[bool, set[str]]:
+    """Validate explicit source bindings for every involved task."""
+    relevant: set[str] = set()
+    for task_id in sorted(task_ids):
+        task = tasks.get(task_id)
+        if not isinstance(task, Mapping):
+            return False, relevant
+        source_id = task.get("source_group")
+        if not isinstance(source_id, str) or source_id not in source_by_id:
+            return False, relevant
+        record = source_by_id[source_id]
+        if (
+            record.get("implicit") is True
+            or record.get("lineage_resolved") is not True
+            or not isinstance(record.get("task_family"), str)
+            or not record["task_family"]
+        ):
+            return False, relevant
+        relevant.add(source_id)
+    return True, relevant
+
+
+def _source_related_resolved(
+    source_id: str, source_by_id: Mapping[str, Mapping[str, Any]]
+) -> bool:
+    """Require every related asset edge to resolve to an explicit lineage."""
+    for related in source_by_id[source_id].get("related_asset_ids") or []:
+        if not isinstance(related, str) or related not in source_by_id:
+            return False
+        related_record = source_by_id[related]
+        if (
+            related_record.get("implicit") is True
+            or related_record.get("lineage_resolved") is not True
+        ):
+            return False
+    return True
+
+
+def _interval_independence_proven(
+    plan: Mapping[str, Any], task_ids: set[str]
+) -> bool:
+    """Require explicit, lineage-resolved source records for every scored task."""
+    source_by_id = _source_records_by_id(plan)
+    if not source_by_id:
+        return False
+    valid, relevant = _task_source_records_valid(
+        _plan_tasks(plan), task_ids, source_by_id
+    )
+    if not valid:
+        return False
+    return all(
+        _source_related_resolved(source_id, source_by_id)
+        for source_id in relevant
+    )
+
+
+def _interval_calibrated(plan: Mapping[str, Any]) -> bool:
+    """Honour an explicit uncalibrated declaration; otherwise use frozen method."""
+    scoring = plan.get("scoring") or {}
+    raw: object = None
+    if isinstance(scoring, Mapping):
+        for key in ("interval_calibrated", "calibrated", "calibration"):
+            if key in scoring:
+                raw = scoring[key]
+                break
+    if raw is None:
+        raw = plan.get("interval_calibrated")
+    if isinstance(raw, Mapping):
+        raw = raw.get("calibrated")
+    return True if raw is None else raw is True
+
+
+def _row_involved_tasks(
+    plan: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    kind: str,
+) -> set[str]:
+    """Return every task whose lineage influences the interval rows."""
+    involved = {str(row.get("task_id") or "") for row in rows}
+    if kind != "si":
+        return involved
+    pairs_by_id = {
+        str(pair.get("pair_id")): pair
+        for pair in plan.get("pairs") or []
+        if isinstance(pair, Mapping)
+    }
+    for row in rows:
+        pair = pairs_by_id.get(str(row.get("pair_id")))
+        if not isinstance(pair, Mapping):
+            continue
+        for key in ("base_task", "self_task", "near_task"):
+            if isinstance(pair.get(key), str):
+                involved.add(str(pair[key]))
+    return involved
+
+
+def _group_rows_by_cluster(
+    roots: Mapping[str, str], rows: Sequence[Mapping[str, Any]]
+) -> dict[str, list[Mapping[str, Any]]]:
+    """Attach every outcome row to its independent source-family root."""
+    clustered: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        task_id = str(row.get("task_id") or "")
+        clustered.setdefault(roots.get(task_id, task_id), []).append(row)
+    return clustered
+
+
+def _cluster_relation_flags(
+    clustered: Mapping[str, Sequence[Mapping[str, Any]]], kind: str
+) -> tuple[bool, bool]:
+    """Detect shared lineage and cross-family correlation inside clusters."""
+    shared_lineage = False
+    cross_family = False
+    for members in clustered.values():
+        units: set[str] = set()
+        families: set[str] = set()
+        for row in members:
+            task_id = str(row.get("task_id") or "")
+            if kind == "si" and row.get("pair_id") is not None:
+                units.add(f"pair:{row['pair_id']}")
+            else:
+                units.add(f"task:{task_id}")
+            if row.get("family") is not None:
+                families.add(str(row["family"]))
+        shared_lineage = shared_lineage or len(units) > 1
+        cross_family = cross_family or len(families) > 1
+    return shared_lineage, cross_family
+
+
+def _valid_cluster_rows(
+    clustered: Mapping[str, Sequence[Mapping[str, Any]]]
+) -> dict[str, list[Mapping[str, Any]]]:
+    """Keep only rows with a family and finite numeric value."""
+    result: dict[str, list[Mapping[str, Any]]] = {}
+    for root, members in clustered.items():
+        valid = [
+            row
+            for row in members
+            if row.get("family") is not None and _finite_number(row.get("value"))
+        ]
+        if valid:
+            result[root] = valid
+    return result
+
+
+def _interval_inputs_usable(
+    rows: Sequence[Mapping[str, Any]],
+    observed: object,
+    missing_families: Sequence[str],
+    valid_cluster_rows: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> bool:
+    """Check that observed and resample inputs exist for interval estimation."""
+    return bool(
+        rows
+        and observed is not None
+        and _finite_number(observed)
+        and not missing_families
+        and valid_cluster_rows
+    )
+
+
+def _replicate_macro(
+    replicate_rows: Sequence[Mapping[str, Any]]
+) -> float | None:
+    """Recompute hierarchical macro mean for one bootstrap replicate."""
+    present_families = sorted({str(row["family"]) for row in replicate_rows})
+    family_means: list[float] = []
+    for family in present_families:
+        family_rows = [
+            row for row in replicate_rows if str(row["family"]) == family
+        ]
+        value = hierarchy_mean(family_rows, {family: 1.0}).get("value")
+        if _finite_number(value):
+            family_means.append(float(cast(int | float, value)))
+    if not family_means:
+        return None
+    return sum(family_means) / len(family_means)
+
+
+def _bootstrap_cluster_replicates(
+    cluster_rows: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    seed_material: str,
+) -> list[float]:
+    """Draw deterministic source-family cluster bootstrap macro replicates."""
+    keys = sorted(cluster_rows)
+    if not keys:
+        return []
+    state = int(hashlib.sha256(seed_material.encode("utf-8")).hexdigest()[:16], 16)
+    replicates: list[float] = []
+    for _ in range(_BOOTSTRAP_RESAMPLES):
+        replicate_rows: list[dict[str, Any]] = []
+        for draw_index in range(len(keys)):
+            state = (state * 6364136223846793005 + 1442695040888963407) & (
+                (1 << 64) - 1
+            )
+            key = keys[(state >> 16) % len(keys)]
+            for row in cluster_rows[key]:
+                replicate_rows.append(
+                    {
+                        "family": str(row["family"]),
+                        "task_id": f"{row.get('task_id')}#{draw_index}",
+                        "chain_id": str(row.get("chain_id") or "default"),
+                        "repetition": row.get("repetition"),
+                        "value": float(cast(int | float, row["value"])),
+                    }
+                )
+        value = _replicate_macro(replicate_rows)
+        if value is not None:
+            replicates.append(value)
+    return replicates
+
+
+def _sorted_quantile(values: Sequence[float], q: float) -> float:
+    """Interpolate one quantile from sorted bootstrap values."""
+    position = q * (len(values) - 1)
+    lower_index = int(position)
+    upper_index = min(lower_index + 1, len(values) - 1)
+    fraction = position - lower_index
+    return values[lower_index] * (1.0 - fraction) + values[upper_index] * fraction
+
+
+def _cluster_interval(
+    plan: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    kind: str,
+    observed: object,
+    confidence: float,
+    seed_material: str,
+    half_range: float,
+    missing_families: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Compute a deterministic source-family cluster bootstrap interval."""
+    level = max(1e-6, min(1.0 - 1e-6, float(confidence)))
+    roots = _source_lineage_roots(plan, kind=kind)
+    involved_tasks = _row_involved_tasks(plan, rows, kind)
+    clustered = _group_rows_by_cluster(roots, rows)
+    shared_lineage, cross_family = _cluster_relation_flags(clustered, kind)
+    independence_proven = _interval_independence_proven(plan, involved_tasks)
+    calibrated = _interval_calibrated(plan)
+    cluster_count = len(clustered)
+    base: dict[str, Any] = {
+        "lower": None,
+        "upper": None,
+        "confidence": level,
+        "observed": observed,
+        "observed_value": observed,
+        "value_range": float(half_range),
+        "clusters": cluster_count,
+        "independent_family_count": cluster_count,
+        "resamples": 0,
+        "insufficient_independent_families": cluster_count < 2,
+        "shared_lineage": shared_lineage,
+        "cross_family_correlated": cross_family,
+        "independence_proven": independence_proven,
+        "calibrated": calibrated,
+        "descriptive_only": True,
+        "inference_eligible": False,
+        "weighting": "task_equal_within_chain_chain_equal_within_family_family_equal_macro",
+    }
+    valid_cluster_rows = _valid_cluster_rows(clustered)
+    if not _interval_inputs_usable(rows, observed, missing_families, valid_cluster_rows):
+        base["method"] = (
+            "unavailable_missing_family"
+            if missing_families
+            else "unavailable_no_observations"
+        )
+        return base
+    if cluster_count < 2:
+        base["method"] = "observed_only_insufficient_independent_families"
+        return base
+    replicates = _bootstrap_cluster_replicates(
+        valid_cluster_rows, seed_material=seed_material
+    )
+    if not replicates:
+        base["method"] = "unavailable_no_observations"
+        return base
+    replicates.sort()
+    alpha = (1.0 - level) / 2.0
+    descriptive_only = (
+        shared_lineage
+        or cross_family
+        or not independence_proven
+        or not calibrated
+    )
+    base.update(
+        {
+            "lower": _sorted_quantile(replicates, alpha),
+            "upper": _sorted_quantile(replicates, 1.0 - alpha),
+            "method": "family_cluster_bootstrap",
+            "resamples": _BOOTSTRAP_RESAMPLES,
+            "descriptive_only": descriptive_only,
+            "inference_eligible": not descriptive_only,
+            "interval_scope": "descriptive" if descriptive_only else "inferential",
+        }
+    )
+    return base
+
+
+def _si_intervals(
+    plan: Mapping[str, Any],
+    si_metrics: Mapping[str, Any],
+    pair_rows: Sequence[Mapping[str, Any]],
+    delta_e2e: float | None,
+    delivery_rows: Sequence[Mapping[str, Any]],
+    confidence: float,
+    si_missing_families: Sequence[str] = (),
+    e2e_missing_families: Sequence[str] = (),
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    delta_si_interval = _cluster_interval(
+        plan,
+        pair_rows,
+        kind="si",
+        observed=si_metrics["macro_gain"],
+        confidence=confidence,
+        seed_material=f"{plan['plan_sha256']}:si:delta_si",
+        half_range=1.0,
+        missing_families=si_missing_families,
+    )
+    delta_e2e_interval = _cluster_interval(
+        plan,
+        delivery_rows,
+        kind="si",
+        observed=delta_e2e,
+        confidence=confidence,
+        seed_material=f"{plan['plan_sha256']}:si:delta_e2e",
+        half_range=1.0,
+        missing_families=e2e_missing_families,
+    )
+    return delta_si_interval, delta_e2e_interval
+
+
+def _rsi_intervals(
+    plan: Mapping[str, Any],
+    metrics: Mapping[str, Any],
+    confidence: float,
+) -> dict[str, dict[str, Any]]:
+    half_ranges = {
+        "first_round_gain": 1.0,
+        "delta_1": 1.0,
+        "delta_0": 1.0,
+        "delta_rsi": 2.0,
+    }
+    quartets = metrics.get("quartets") or []
+    intervals: dict[str, dict[str, Any]] = {}
+    for name, half_range in half_ranges.items():
+        rows = [
+            {
+                "family": row["family"],
+                "task_id": row["task_id"],
+                "chain_id": row["chain_id"],
+                "repetition": row["repetition"],
+                "value": row[name],
+            }
+            for row in quartets
+            if isinstance(row, Mapping)
+        ]
+        intervals[name] = _cluster_interval(
+            plan,
+            rows,
+            kind="rsi",
+            observed=metrics.get(name),
+            confidence=confidence,
+            seed_material=f"{plan['plan_sha256']}:rsi:{name}",
+            half_range=half_range,
+            missing_families=tuple(
+                metrics.get("macro", {}).get(name, {}).get("missing_families") or []
+            ),
+        )
+    return intervals
 
 
 def _cell_index(plan: Mapping[str, Any]) -> dict[tuple[object, ...], str]:
@@ -205,6 +765,47 @@ def _planned_delivery_rates(
     }
 
 
+def _delivered_value(info: Mapping[str, Any] | None) -> float:
+    """Return one planned delivery indicator without treating missing as pass."""
+    if info and info.get("eligible") and info.get("business_pass") is True:
+        return 1.0
+    return 0.0
+
+
+def _si_delivery_row(
+    plan: Mapping[str, Any],
+    evidence: Mapping[str, Any],
+    pair: Mapping[str, Any],
+    chain: str,
+    rep: int,
+    b0_id: str | None,
+    b1_id: str | None,
+) -> tuple[Any, str, dict[str, Any]]:
+    """Build the planned-delivery diff row and near-cell family identity."""
+    near_task = str(pair["near_task"])
+    near_cell = next(
+        (cell for cell in plan["cells"] if cell["cell_id"] == b1_id),
+        None,
+    )
+    family = (
+        _family_for_cell(plan, near_cell)
+        if near_cell is not None
+        else pair.get("family")
+    )
+    cell_infos = evidence["cell_infos"]
+    b0_info = cell_infos.get(str(b0_id)) if b0_id is not None else None
+    b1_info = cell_infos.get(str(b1_id)) if b1_id is not None else None
+    row = {
+        "family": family,
+        "task_id": near_task,
+        "chain_id": chain,
+        "repetition": rep,
+        "value": _delivered_value(b0_info) * -1.0 + _delivered_value(b1_info),
+        "pair_id": pair["pair_id"],
+    }
+    return family, near_task, row
+
+
 def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[str, Any]:
     index = _cell_index(plan)
     families = (plan.get("scoring") or {}).get("families") or {}
@@ -213,6 +814,8 @@ def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[st
     eval_repetitions = int(plan.get("eval_repetitions") or 1)
     replanned = len(pairs_plan) * len(chains) * eval_repetitions
     valid_pairs: list[dict[str, Any]] = []
+    si_rows: list[dict[str, Any]] = []
+    delivery_rows: list[dict[str, Any]] = []
     pair_details: list[dict[str, Any]] = []
     not_comparable: dict[str, int] = {}
     self_pairs: list[dict[str, Any]] = []
@@ -242,6 +845,7 @@ def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[st
                 and update
                 and update.get("status") == "updated"
                 and update.get("source") == plan["learning_source"]
+                and evidence.get("update_eligibility", {}).get(update_id) is True
                 and update_id not in evidence["revocations"]["revoked_updates"]
             )
             learning_successes += int(learning_success)
@@ -263,19 +867,23 @@ def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[st
                 b1_id = index.get((chain, pair_id, "near_candidate", rep))
                 b0 = _cell_outcome(evidence, b0_id)
                 b1 = _cell_outcome(evidence, b1_id)
+                family, near_task, delivery_row = _si_delivery_row(
+                    plan,
+                    evidence,
+                    pair,
+                    chain,
+                    rep,
+                    b0_id,
+                    b1_id,
+                )
+                delivery_rows.append(delivery_row)
                 pair_record = {"pair_id": pair_id, "chain_id": chain, "repetition": rep}
                 if b0["eligible"] and b1["eligible"]:
                     label = outcome_label(b0["business_pass"], b1["business_pass"])
-                    family = _family_for_cell(
-                        plan,
-                        next(cell for cell in plan["cells"] if cell["cell_id"] == b1_id),
-                    )
                     diff = float(int(b1["business_pass"]) - int(b0["business_pass"]))
                     record = {
                         "family": family,
-                        "task_id": plan["pairs"][0]["near_task"]
-                        if len(pairs_plan) == 1
-                        else pair.get("near_task"),
+                        "task_id": near_task,
                         "chain_id": chain,
                         "repetition": rep,
                         "baseline_pass": b0["business_pass"],
@@ -284,6 +892,16 @@ def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[st
                         "pair_id": pair_id,
                     }
                     valid_pairs.append(record)
+                    si_rows.append(
+                        {
+                            "family": family,
+                            "task_id": near_task,
+                            "chain_id": chain,
+                            "repetition": rep,
+                            "value": diff,
+                            "pair_id": pair_id,
+                        }
+                    )
                     pair_details.append(
                         {**pair_record, "outcome": label, "diff": diff, "valid": True}
                     )
@@ -350,6 +968,9 @@ def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[st
                         continue
                     diag_planned += 1
                     diag_outcome = _cell_outcome(evidence, diag_id)
+                    diag_cell = next(
+                        cell for cell in plan["cells"] if cell["cell_id"] == diag_id
+                    )
                     reference = b1 if source_kind == "auto" else _cell_outcome(
                         evidence,
                         index.get((chain, pair_id, "diag_direct_auto", rep)),
@@ -357,6 +978,9 @@ def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[st
                     if reference["eligible"] and diag_outcome["eligible"]:
                         bucket.append(
                             {
+                                "family": _family_for_cell(plan, diag_cell),
+                                "task_id": pair["near_task"],
+                                "pair_id": pair_id,
                                 "chain_id": chain,
                                 "repetition": rep,
                                 "baseline_pass": reference["business_pass"],
@@ -391,6 +1015,52 @@ def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[st
         compute_si(self_pairs, families=families)["counts"] if self_pairs else None
     )
     self_micro = self_counts["micro_gain"] if self_counts else None
+    thresholds = (plan.get("scoring") or {}).get("thresholds") or {}
+    min_si_gain = float(thresholds.get("min_si_gain", 0.0))
+    min_e2e_gain = float(thresholds.get("min_e2e_gain", 0.0))
+    min_rsi_gain = float(thresholds.get("min_rsi_gain", 0.0))
+    min_strategy_gain = float(thresholds.get("min_strategy_gain", 0.0))
+    non_inferiority_raw = thresholds.get("non_inferiority")
+    non_inferiority = (
+        float(non_inferiority_raw) if non_inferiority_raw is not None else None
+    )
+    confidence = float(thresholds.get("confidence", 0.95))
+    coverage_required = float(thresholds.get("coverage_required", 1.0))
+    conditional_gain = si_metrics["macro_gain"]
+    delta_si_interval, delta_e2e_interval = _si_intervals(
+        plan,
+        si_metrics,
+        si_rows,
+        delta_e2e,
+        delivery_rows,
+        confidence,
+        si_metrics.get("missing_families") or (),
+        sorted(
+            set(baseline_delivery.get("missing_families") or [])
+            | set(candidate_delivery.get("missing_families") or [])
+        ),
+    )
+    lower_si = delta_si_interval.get("lower")
+    lower_e2e = delta_e2e_interval.get("lower")
+    threshold_condition = (
+        bool(delta_si_interval.get("inference_eligible"))
+        and lower_si is not None
+        and float(lower_si) > min_si_gain
+    )
+    pair_coverage = ratio(int(counts["N"]), replanned)
+    coverage_condition = pair_coverage is not None and pair_coverage >= coverage_required
+    e2e_threshold_condition = (
+        bool(delta_e2e_interval.get("inference_eligible"))
+        and lower_e2e is not None
+        and float(lower_e2e) > min_e2e_gain
+    )
+    non_inferiority_condition = None
+    if non_inferiority is not None:
+        non_inferiority_condition = (
+            bool(delta_e2e_interval.get("inference_eligible"))
+            and lower_e2e is not None
+            and float(lower_e2e) >= -non_inferiority
+        )
     rerun_valid = len(diag_rerun_pairs)
     rerun_flips = sum(
         1 for row in diag_rerun_pairs if row["first"] != row["second"]
@@ -415,6 +1085,17 @@ def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[st
             if update["update_id"] in evidence["revocations"]["revoked_updates"]
         )
     )
+    conditions_met = bool(
+        threshold_condition
+        and e2e_threshold_condition
+        and coverage_condition
+        and non_inferiority_condition is not False
+    )
+    confirmatory_integrity = bool(
+        not revoked_confirmation
+        and evidence.get("formal_evidence")
+        and evidence.get("evidence_complete")
+    )
     result = {
         "learning_source": plan["learning_source"],
         "title": f"conditional_si_gain [{plan['learning_source']}]",
@@ -431,7 +1112,33 @@ def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[st
         "missing_families": si_metrics["missing_families"],
         "planned_pairs": replanned,
         "valid_pairs": counts["N"],
-        "pair_coverage": ratio(int(counts["N"]), replanned),
+        "pair_coverage": pair_coverage,
+        "threshold_condition_met": threshold_condition,
+        "conditional_gain_threshold_met": threshold_condition,
+        "e2e_threshold_condition_met": e2e_threshold_condition,
+        "coverage_condition_met": coverage_condition,
+        "non_inferiority_condition_met": non_inferiority_condition,
+        "min_si_gain": min_si_gain,
+        "min_e2e_gain": min_e2e_gain,
+        "min_rsi_gain": min_rsi_gain,
+        "min_strategy_gain": min_strategy_gain,
+        "non_inferiority": non_inferiority,
+        "confidence": confidence,
+        "coverage_required": coverage_required,
+        "confidence_intervals": {
+            "delta_si": delta_si_interval,
+            "delta_e2e": delta_e2e_interval,
+        },
+        "delta_si_interval": delta_si_interval,
+        "delta_e2e_interval": delta_e2e_interval,
+        "point_threshold_met": (
+            conditional_gain is not None and conditional_gain > min_si_gain
+        ),
+        "conditions_met": conditions_met,
+        "effect_conclusion_valid": conditions_met,
+        "capability_improvement_supported": bool(
+            conditions_met and confirmatory_integrity
+        ),
         "not_comparable": dict(sorted(not_comparable.items())),
         "pairs": pair_details,
         "seed_records": seed_records,
@@ -488,7 +1195,7 @@ def evaluate_si(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[st
                 "valid_pairs": human_metrics["counts"]["N"] if human_metrics else 0,
             },
         },
-        "confirmatory_conclusion_valid": not revoked_confirmation,
+        "confirmatory_conclusion_valid": confirmatory_integrity,
         "revocation_affects_main": revoked_confirmation,
     }
     return result
@@ -502,6 +1209,8 @@ def _rsi_chain_qualification(
         updates_by_chain_role[(update.get("chain_id"), update["child_role"])] = update
     revoked_updates = evidence["revocations"]["revoked_updates"]
     revoked_versions = set(evidence["revocations"]["affected_versions"])
+    invalid_updates = evidence.get("invalid_updates") or {}
+    update_eligibility = evidence.get("update_eligibility") or {}
     chains = plan.get("chains") or []
     result: dict[str, Any] = {}
     complete = 0
@@ -559,6 +1268,8 @@ def _rsi_chain_qualification(
                 reason = "revoked_update"
             elif role in revoked_versions:
                 reason = "revoked_version"
+            elif update_id in invalid_updates:
+                reason = "update_rejected:" + ",".join(invalid_updates[update_id])
             elif stored is None:
                 reason = "update_missing"
             elif stored.get("status") != "updated":
@@ -567,6 +1278,8 @@ def _rsi_chain_qualification(
                 reason = f"update_source_mismatch:{stored.get('source')}"
             elif not stored.get("child_manifest_digest"):
                 reason = "update_missing_child_manifest"
+            elif not update_eligibility.get(str(update_id), False):
+                reason = "update_learning_cell_not_passed"
             else:
                 available = True
                 manifest_digest = stored.get("child_manifest_digest")
@@ -919,16 +1632,48 @@ def evaluate_rsi(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[s
         planned_delivery[role] = delivery
     thresholds = (plan.get("scoring") or {}).get("thresholds") or {}
     min_rsi_gain = float(thresholds.get("min_rsi_gain", 0.0))
+    min_strategy_gain = float(thresholds.get("min_strategy_gain", 0.0))
     coverage_required = float(thresholds.get("coverage_required", 1.0))
+    non_inferiority_raw = thresholds.get("non_inferiority")
+    non_inferiority = (
+        float(non_inferiority_raw) if non_inferiority_raw is not None else None
+    )
+    confidence = float(thresholds.get("confidence", 0.95))
     delta_rsi = metrics["delta_rsi"]
     delta_1 = metrics["delta_1"]
     delta_0 = metrics["delta_0"]
     first_round = metrics["first_round_gain"]
     micro = metrics["micro"]
+    rsi_intervals = _rsi_intervals(plan, metrics, confidence)
+    lower_rsi = rsi_intervals["delta_rsi"].get("lower")
+    lower_first_round = rsi_intervals["first_round_gain"].get("lower")
+    rsi_inference_eligible = bool(
+        rsi_intervals["delta_rsi"].get("inference_eligible")
+    )
+    first_round_inference_eligible = bool(
+        rsi_intervals["first_round_gain"].get("inference_eligible")
+    )
     first_round_positive = first_round is not None and first_round > 0
     delta1_positive = delta_1 is not None and delta_1 > 0
     direction_condition = first_round_positive and delta1_positive
-    threshold_condition = delta_rsi is not None and delta_rsi >= min_rsi_gain
+    threshold_condition = (
+        rsi_inference_eligible
+        and lower_rsi is not None
+        and float(lower_rsi) > min_rsi_gain
+    )
+    strategy_threshold = max(min_rsi_gain, min_strategy_gain)
+    strategy_gain_condition = (
+        rsi_inference_eligible
+        and lower_rsi is not None
+        and float(lower_rsi) > strategy_threshold
+    )
+    non_inferiority_condition = None
+    if non_inferiority is not None:
+        non_inferiority_condition = (
+            first_round_inference_eligible
+            and lower_first_round is not None
+            and float(lower_first_round) >= -non_inferiority
+        )
     coverage = ratio(complete, planned_quartets)
     claim_mode = str(thresholds.get("claim_mode") or "standard")
     complete_chain_ok = complete_chains == planned_chains and planned_chains > 0
@@ -936,9 +1681,10 @@ def evaluate_rsi(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[s
         strategy_criterion = bool(
             delta_1 is not None
             and delta_1 > 0
-            and threshold_condition
+            and strategy_gain_condition
             and (coverage is not None and coverage >= coverage_required)
             and complete_chain_ok
+            and non_inferiority_condition is not False
         )
         standard_conditions = bool(
             direction_condition
@@ -956,19 +1702,29 @@ def evaluate_rsi(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[s
             and coverage >= coverage_required
             and complete_chain_ok
         )
-    blind_stage_closed = bool(evidence.get("stage_closure")) or (
-        all(
-            isinstance(evidence["receipts"].get(cell["cell_id"]), Mapping)
-            and evidence["receipts"][cell["cell_id"]].get("blind_stage_closed") is True
-            for cell in plan["cells"]
-            if cell["phase"] == "rsi_eval"
-        )
-        and any(cell["phase"] == "rsi_eval" for cell in plan["cells"])
+    capability_supported = bool(
+        strategy_criterion
+        if claim_mode in {"strategy", "learning_strategy", "strategy_delayed"}
+        else standard_conditions
     )
+    closure = evidence.get("stage_closure")
+    closure_valid = bool(
+        isinstance(closure, Mapping)
+        and closure.get("schema_version") == STAGE_CLOSURE_SCHEMA
+        and closure.get("plan_sha256") == plan["plan_sha256"]
+        and closure.get("all_learning_settled") is True
+    )
+    blind_stage_closed = closure_valid
     revoked_main = any(
         cell["cell_id"] in evidence["revocations"]["revoked_cells"]
         for cell in plan["cells"]
         if cell["phase"] in {"rsi_d1", "rsi_d2", "rsi_eval"}
+    )
+    confirmatory_integrity = bool(
+        not revoked_main
+        and evidence.get("formal_evidence")
+        and evidence.get("evidence_complete")
+        and blind_stage_closed
     )
     missing_versions = [
         {
@@ -1006,6 +1762,9 @@ def evaluate_rsi(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[s
         "micro_delta_rsi": micro["delta_rsi"],
         "micro": micro,
         "macro": metrics["macro"],
+        "confidence_intervals": rsi_intervals,
+        "delta_rsi_interval": rsi_intervals["delta_rsi"],
+        "first_round_gain_interval": rsi_intervals["first_round_gain"],
         "families": {
             name: metrics["macro"][name]["families"]
             for name in ("first_round_gain", "delta_1", "delta_0", "delta_rsi")
@@ -1021,21 +1780,37 @@ def evaluate_rsi(plan: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[s
             "experimental_second_positive": delta1_positive,
             "direction_condition_met": direction_condition,
             "threshold_condition_met": threshold_condition,
+            "strategy_gain_condition_met": strategy_gain_condition,
+            "non_inferiority_condition_met": non_inferiority_condition,
             "claim_mode": claim_mode,
             "min_rsi_gain": min_rsi_gain,
+            "min_strategy_gain": min_strategy_gain,
+            "strategy_threshold": strategy_threshold,
+            "non_inferiority": non_inferiority,
+            "confidence": confidence,
+            "delta_rsi_lower_bound": lower_rsi,
+            "first_round_lower_bound": lower_first_round,
             "coverage_required": coverage_required,
             "standard_conditions_met": standard_conditions,
             "strategy_criterion_met": strategy_criterion,
             "blind_stage_closed": blind_stage_closed,
+            "rsi_inference_eligible": rsi_inference_eligible,
+            "first_round_inference_eligible": first_round_inference_eligible,
         },
         "direction_condition_met": direction_condition,
         "threshold_condition_met": threshold_condition,
+        "strategy_gain_condition_met": strategy_gain_condition,
+        "non_inferiority_condition_met": non_inferiority_condition,
         "standard_conditions_met": standard_conditions,
         "strategy_criterion_met": strategy_criterion,
+        "effect_conclusion_valid": capability_supported,
+        "capability_improvement_supported": bool(
+            capability_supported and confirmatory_integrity
+        ),
         "blind_stage_closed": blind_stage_closed,
         "experience_swap": _evaluate_experience_swap(plan, evidence),
         "learning_strategy": _evaluate_strategy_diagnostic(plan, evidence),
-        "confirmatory_conclusion_valid": not revoked_main,
+        "confirmatory_conclusion_valid": confirmatory_integrity,
         "revocation_affects_main": revoked_main,
     }
 
@@ -1056,6 +1831,14 @@ def _provenance(evidence: Mapping[str, Any]) -> dict[str, Any]:
                 labels.add(str(entry["label"]))
     return {
         "development_fixture": fixture,
+        "formal_evidence": bool(evidence.get("formal_evidence")),
+        "evidence_complete": bool(evidence.get("evidence_complete")),
+        "development_only": bool(fixture)
+        or any(
+            isinstance(receipt.get("isolation"), Mapping)
+            and receipt["isolation"].get("development_only") is True
+            for receipt in evidence.get("receipts", {}).values()
+        ),
         "label": sorted(labels)[0] if len(labels) == 1 else (sorted(labels) if labels else None),
         "production_claim": False if fixture else None,
         "model_calls": 0 if fixture else None,
@@ -1110,6 +1893,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                 f"- New pass rate: {_pct(si['new_pass_rate'])}; regression rate: {_pct(si['regression_rate'])}",
                 f"- Planned delivery baseline: {_pct(si['planned_delivery']['baseline']['macro_planned_delivery_rate'])}; candidate: {_pct(si['planned_delivery']['candidate']['macro_planned_delivery_rate'])}",
                 f"- E2E gain: {_pct(si['planned_delivery']['delta_e2e'])}",
+                f"- ΔSI interval: observed {_pct(si['delta_si_interval'].get('observed'))}; lower {_pct(si['delta_si_interval'].get('lower'))}; upper {_pct(si['delta_si_interval'].get('upper'))}; scope {_md_safe(si['delta_si_interval'].get('interval_scope') or 'unavailable')}",
+                f"- ΔE2E interval: observed {_pct(si['delta_e2e_interval'].get('observed'))}; lower {_pct(si['delta_e2e_interval'].get('lower'))}; upper {_pct(si['delta_e2e_interval'].get('upper'))}; scope {_md_safe(si['delta_e2e_interval'].get('interval_scope') or 'unavailable')}",
                 f"- Learning success: {si['learning_success_count']}/{si['learning_units']}",
                 f"- Self retest Δself: {_pct(si['self_retest']['delta_self'])}",
                 f"- Not comparable reasons: `{json.dumps(si['not_comparable'], sort_keys=True)}`",
@@ -1137,6 +1922,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                 f"- Raw scores: `{json.dumps({k: v['mean_score'] for k, v in rsi['versions'].items()}, sort_keys=True)}`",
                 f"- First-round gain: {_pct(rsi['first_round_gain'])}",
                 f"- Δ1 experimental: {_pct(rsi['delta_1'])}; Δ0 control: {_pct(rsi['delta_0'])}; ΔRSI: {_pct(rsi['delta_rsi'])}",
+                f"- ΔRSI interval: observed {_pct(rsi['delta_rsi_interval'].get('observed'))}; lower {_pct(rsi['delta_rsi_interval'].get('lower'))}; upper {_pct(rsi['delta_rsi_interval'].get('upper'))}; scope {_md_safe(rsi['delta_rsi_interval'].get('interval_scope') or 'unavailable')}",
                 f"- Direction condition: {rsi['direction_condition_met']}; threshold: {rsi['threshold_condition_met']}; strategy criterion: {rsi['strategy_criterion_met']}",
                 f"- Blind stage closed: {rsi['blind_stage_closed']}",
                 f"- Experience swap source effect: {_pct((rsi.get('experience_swap') or {}).get('source_effect_mean'))}",
@@ -1218,6 +2004,25 @@ def score_evolution(
         verify_plan_digest(plan)
     else:
         plan = load_plan(Path(plan_input))
+    learning_source = plan.get("learning_source")
+    if learning_source not in {"controlled_injection", "agent_native", "human"}:
+        raise ValueError(f"unsupported learning_source: {learning_source!r}")
+    rsi_block = plan.get("rsi")
+    if isinstance(rsi_block, Mapping) and rsi_block.get("learning_source") not in {
+        None,
+        learning_source,
+    }:
+        raise ValueError("RSI learning_source conflicts with top-level learning_source")
+    for update_spec in plan.get("updates") or []:
+        if update_spec.get("source") not in {None, learning_source}:
+            raise ValueError(
+                f"update {update_spec.get('update_id')} source conflicts with plan learning_source"
+            )
+        child_version = (plan.get("versions") or {}).get(update_spec.get("child_role"))
+        if not isinstance(child_version, Mapping) or not child_version.get("generated"):
+            raise ValueError(
+                f"update {update_spec.get('update_id')} child version must be generated"
+            )
     artifacts = load_run_artifacts(
         run_input,
         updates=updates,
@@ -1313,6 +2118,28 @@ def score_evolution(
         report["retention_context"] = plan["retention"]
     if plan.get("provenance") or report["provenance"].get("development_fixture"):
         report["provenance"]["production_claim"] = False
+    formal_conclusion_valid = (
+        bool(report["provenance"].get("formal_evidence"))
+        and bool(report["provenance"].get("evidence_complete"))
+        and not bool(report["revocations"].get("confirmation_revoked"))
+    )
+    if kind == "rsi":
+        formal_conclusion_valid = formal_conclusion_valid and bool(
+            report["rsi"].get("blind_stage_closed")
+        )
+    report["formal_conclusion_valid"] = formal_conclusion_valid
+    if kind == "si":
+        effect_valid = bool(report["si"].get("effect_conclusion_valid"))
+        report["effect_conclusion_valid"] = effect_valid
+        report["capability_improvement_supported"] = bool(
+            formal_conclusion_valid and effect_valid
+        )
+    elif kind == "rsi":
+        effect_valid = bool(report["rsi"].get("effect_conclusion_valid"))
+        report["effect_conclusion_valid"] = effect_valid
+        report["capability_improvement_supported"] = bool(
+            formal_conclusion_valid and effect_valid
+        )
     report["markdown_redacted"] = True
     if output is not None:
         destination = Path(output)

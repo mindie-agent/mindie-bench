@@ -786,6 +786,8 @@ def _probe_flag_failure(parsed: Mapping[str, Any]) -> str | None:
         parsed.get("home_ok") is True,
         parsed.get("outbound_network_denied") is True,
         parsed.get("listener_bind_denied") is True,
+        parsed.get("leaked_reads") == [],
+        parsed.get("errors") == [],
     )
     return None if all(required) else "probe_required_denial_or_write_missing"
 
@@ -798,7 +800,13 @@ def _probe_identity_failure(
     if parsed.get("passed") is not True:
         return "probe_checks_failed"
     expected = {str(path) for path in denied_paths}
-    if set(map(str, parsed.get("denied_reads") or [])) != expected:
+    denied_raw = parsed.get("denied_reads")
+    denied = list(map(str, denied_raw)) if isinstance(denied_raw, list) else []
+    if (
+        len(denied) != len(expected)
+        or len(set(denied)) != len(denied)
+        or set(denied) != expected
+    ):
         return "probe_denied_paths_mismatch"
     return _probe_flag_failure(parsed)
 

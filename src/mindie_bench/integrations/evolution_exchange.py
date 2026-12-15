@@ -484,6 +484,8 @@ def manifest_document(spec: BenchmarkSpec, assignments: tuple[CaseAssignment, ..
     """Validate and serialise assignments into a JSON-ready manifest."""
     spec.validate()
     suite_digest(assignments)
+    if assignments[0].case.dataset_digest != spec.dataset_digest:
+        raise ValueError("case dataset_digest differs from the benchmark")
     rows: list[dict[str, Any]] = []
     for item in assignments:
         row = asdict(item)
@@ -504,6 +506,8 @@ def verdict_document(
 ) -> dict[str, Any]:
     """Validate and serialise one independent verdict report."""
     spec.validate()
+    if case.dataset_digest != spec.dataset_digest:
+        raise ValueError("case dataset_digest differs from the benchmark")
     verify_verdict(case, submission, verdict)
     body = asdict(verdict)
     body["metrics"] = [list(row) for row in verdict.metrics]

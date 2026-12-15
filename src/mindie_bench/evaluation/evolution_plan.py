@@ -31,6 +31,7 @@ from mindie_bench.evaluation.evolution_plan_support import (
     assign_input_commitments,
     audit_sources,
     canonical_purpose,
+    diagnostic_enabled,
     get_alias,
     normalize_base_knowledge,
     normalize_diagnostics,
@@ -138,16 +139,23 @@ def _diag_raw_tasks(diag_raw: object) -> list[str]:
     if not isinstance(diag_raw, Mapping):
         return []
     result: list[str] = []
-    for key in ("experience_swap", "swap", "learning_strategy", "strategy"):
-        value = diag_raw.get(key)
-        if isinstance(value, Mapping):
-            tasks = get_alias(value, ("tasks", "task_ids", "diagnostic_tasks"))
-            if isinstance(tasks, list):
-                result.extend(str(item) for item in tasks if isinstance(item, str))
-    for key in ("diagnostic_tasks", "swap_tasks", "strategy_tasks"):
-        value = diag_raw.get(key)
-        if isinstance(value, list):
-            result.extend(str(item) for item in value if isinstance(item, str))
+    for aliases, fallback_keys in (
+        (("experience_swap", "swap"), ("diagnostic_tasks", "swap_tasks")),
+        (("learning_strategy", "strategy"), ("strategy_tasks", "diagnostic_tasks")),
+    ):
+        if not any(key in diag_raw and diag_raw[key] is not None for key in aliases):
+            continue
+        raw = get_alias(diag_raw, aliases)
+        if not diagnostic_enabled(raw):
+            continue
+        config = raw if isinstance(raw, Mapping) else {}
+        tasks = get_alias(
+            config,
+            ("tasks", "task_ids", "diagnostic_tasks"),
+            get_alias(diag_raw, fallback_keys, []),
+        )
+        if isinstance(tasks, list):
+            result.extend(str(item) for item in tasks if isinstance(item, str))
     return list(dict.fromkeys(result))
 
 
@@ -173,6 +181,7 @@ def _normalize_si_pairs(
     pairs: list[dict[str, Any]] = []
     groups: dict[str, str] = {}
     seen_pairs: set[str] = set()
+    seen_near_tasks: set[str] = set()
     for index, raw in enumerate(raw_pairs):
         if not isinstance(raw, Mapping):
             raise PlanValidationError("pair entries must be objects")
@@ -189,6 +198,11 @@ def _normalize_si_pairs(
         near_id = _add_task_ref(raw_tasks, near_raw, field_name="pair.near_dev")
         self_raw = get_alias(raw, ("self_task", "retest_task", "self"), base_raw)
         self_id = _add_task_ref(raw_tasks, self_raw, field_name="pair.self_task")
+        if near_id in seen_near_tasks:
+            raise PlanValidationError(
+                f"duplicate scoring pair near_dev task: {near_id}"
+            )
+        seen_near_tasks.add(near_id)
         if near_id in {base_id, self_id}:
             raise PlanValidationError(
                 f"pair {pair_id} cannot use the same task for learning and migration"
@@ -232,6 +246,7 @@ def _normalize_rsi(
     config: Mapping[str, Any],
     raw_tasks: dict[str, dict[str, Any]],
     default_repetitions: int,
+    learning_source: str,
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, str]]:
     block = config.get("rsi") or config.get("level2")
     if not isinstance(block, Mapping):
@@ -322,13 +337,26 @@ def _normalize_rsi(
     repetitions = get_alias(block, ("eval_repetitions", "repetitions"), default_repetitions)
     if type(repetitions) is not int or repetitions < 1:
         raise PlanValidationError("RSI eval_repetitions must be a positive integer")
+    nested_source_raw = get_alias(block, ("learning_source",))
+    if nested_source_raw is not None:
+        nested_source = {
+            "native": "agent_native",
+            "agent": "agent_native",
+            "controlled": "controlled_injection",
+            "injection": "controlled_injection",
+            "manual": "human",
+        }.get(str(nested_source_raw).lower(), str(nested_source_raw))
+        if nested_source != learning_source:
+            raise PlanValidationError(
+                "RSI learning_source conflicts with top-level learning_source"
+            )
     return (
         {
             "d1_task": d1_id,
             "d2_task": d2_id,
             "eval_tasks": eval_tasks,
             "eval_repetitions": repetitions,
-            "learning_source": get_alias(block, ("learning_source",)),
+            "learning_source": learning_source,
             "branches": ["experimental", "control"],
         },
         groups,
@@ -661,7 +689,9 @@ def _build_si_cells(
         pair_id = pair["pair_id"]
         candidate_role = str(pair.get("candidate_version") or "V1")
         if len(pairs) > 1 and pair.get("candidate_version") is None:
-            candidate_role = f"V1__{pair_id}"
+            auto_role = f"V1__{pair_id}"
+            if auto_role in versions:
+                candidate_role = auto_role
         if candidate_role not in versions:
             raise PlanValidationError(f"pair {pair_id} candidate version {candidate_role} is missing")
         base_task, near_task, self_task = (
@@ -1090,7 +1120,11 @@ def _build_retention_cells(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     candidate = _resolve_role(retention.get("candidate"), versions, "candidate")
     parent = _resolve_role(retention.get("parent"), versions, "parent")
-    default_anchor = _resolve_role(retention.get("anchor"), versions, "anchor")
+    anchor_raw = retention.get("anchor")
+    if anchor_raw is None and "anchor" not in versions:
+        default_anchor = parent
+    else:
+        default_anchor = _resolve_role(anchor_raw, versions, "anchor")
     domains: dict[str, dict[str, Any]] = {}
     normalized_raw_domains = retention["domains"]
     periods = int(retention["repetitions"])
@@ -1106,6 +1140,15 @@ def _build_retention_cells(
             "candidate_role": candidate,
             "parent_role": parent,
         }
+        anchor_canonical = str(aliases.get(anchor, anchor))
+        if not spec.get("absolute_only") and anchor_canonical == str(
+            aliases.get(candidate, candidate)
+        ):
+            raise PlanValidationError(
+                "retention candidate and anchor roles must differ for compared domains"
+            )
+    if str(aliases.get(candidate, candidate)) == str(aliases.get(parent, parent)):
+        raise PlanValidationError("retention candidate and parent roles must differ")
     for task_id in retention["tasks"]:
         task = tasks[task_id]
         domain = str(task["domain"])
@@ -1166,6 +1209,8 @@ def _build_growth_cells(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     candidate = _resolve_role(growth.get("candidate"), versions, "candidate")
     parent = _resolve_role(growth.get("parent"), versions, "parent")
+    if str(aliases.get(candidate, candidate)) == str(aliases.get(parent, parent)):
+        raise PlanValidationError("growth candidate and parent roles must differ")
     canonical_roles: list[str] = []
     for role in (candidate, parent):
         canonical = aliases.get(role, role)
@@ -1622,7 +1667,7 @@ def build_evolution_plan(
             )
     elif study_kind == "rsi":
         rsi, task_groups, rsi_hints = _normalize_rsi(
-            loaded, raw_tasks, eval_repetitions
+            loaded, raw_tasks, eval_repetitions, learning_source
         )
         task_family_hints.update(rsi_hints)
         scored_tasks = [item["task_id"] for item in rsi["eval_tasks"]]
@@ -1751,6 +1796,11 @@ def build_evolution_plan(
         )
         growth_raw = growth_norm
     _validate_cells_and_updates(cells, updates, versions=versions)
+    for update in updates:
+        if update.get("source") != learning_source:
+            raise PlanValidationError(
+                f"update {update['update_id']} source differs from plan learning_source"
+            )
     _effective_max_gain(budget, cells)
     seed_secret = loaded.get("seed_secret")
     if seed_secret is not None and type(seed_secret) is not str:
