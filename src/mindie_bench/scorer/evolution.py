@@ -109,7 +109,7 @@ def _cell_outcome(
             "present": False,
             "eligible": False,
             "business_valid": False,
-            "business_pass": None,
+            "business_pass": None,  # nosec B105 - nullable outcome field, not a secret
             "terminal_status": None,
             "plan_status": "planned",
             "isolation_status": "pending",

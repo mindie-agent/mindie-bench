@@ -30,12 +30,6 @@ ALL_TERMINALS = frozenset(
 )
 
 
-def _ensure_mapping(value: object, name: str) -> dict[str, Any]:
-    if not isinstance(value, Mapping):
-        raise ValueError(f"{name} must be an object")
-    return dict(value)
-
-
 def _receipt_key(receipt: Mapping[str, Any]) -> str:
     return canonical_digest(
         {key: value for key, value in receipt.items() if key != "receipt_sha256"}
@@ -656,7 +650,7 @@ def evaluate_evidence(
                 {
                     "eligible": False,
                     "business_valid": False,
-                    "business_pass": None,
+                    "business_pass": None,  # nosec B105 - nullable outcome field, not a secret
                     "terminal_status": None,
                     "plan_status": "planned",
                     "isolation_status": "pending",
@@ -976,7 +970,7 @@ def summarize_denominators(
     plan: Mapping[str, Any], cell_infos: Mapping[str, Mapping[str, Any]]
 ) -> dict[str, Any]:
     terminal_counts = {
-        "completed_pass": 0,
+        "completed_pass": 0,  # nosec B105 - counter key, not a secret
         "completed_fail": 0,
         "infra_failed": 0,
         "unknown": 0,

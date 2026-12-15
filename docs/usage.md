@@ -526,6 +526,9 @@ exchange and recomputes evidence.
 uv run mindie-bench evolution-plan --config study.json --output runs/plan.json
 uv run mindie-bench evolution-run --plan runs/plan.json --output runs/run \
   --solver-command '/absolute/python /absolute/solver.py'
+# Single-file external solver with verified host OS isolation:
+uv run mindie-bench evolution-run --plan runs/plan.json --output runs/run \
+  --solver-command '/absolute/python /absolute/solver.py' --native-isolation
 uv run mindie-bench evolution-score --plan runs/plan.json --run runs/run \
   --revocations runs/revocations.json --output runs/score
 ```
@@ -626,6 +629,46 @@ The fixture path keeps its development plumbing flow under the explicitly
 labelled development-only audit hook, but its receipts and reports remain
 `production_claim=false` and cannot be used as formal isolation evidence or
 product conclusions.
+
+For an external trusted single-file Python solver,
+`evolution-run --native-isolation` opts into host OS confinement (macOS
+`sandbox-exec` or Linux `bubblewrap`) through
+`runner.sandbox.native_command`. The same explicit mode can be frozen in a
+plan or execution config as `execution.native_isolation=true`
+(or top-level `native_isolation` in the execution config); an explicit CLI
+flag and a frozen `false` value conflict and are rejected rather than silently
+overridden. Native isolation is accepted only for a canonical Python
+interpreter executable plus one standalone canonical `.py` solver file, with
+no interpreter flags, extra arguments, path aliases, repository/task files,
+symlinks or hard links. The interpreter is resolved to its real binary and must
+match the running Bench interpreter (a virtualenv symlink to that same binary
+is accepted); alternate interpreters are rejected before any runtime probe.
+The solver file must live outside the repository and task material. The host
+grants read access only to that solver file, the interpreter and its canonical
+standard-library/shared-library runtime, and read/write access only to the
+current cell's private workspace and home. Repository files, judge/oracle
+files, other tasks and sessions, credentials, parent directories, and network
+in/out are not granted. A host probe runs under the exact solver policy before
+dispatch and must prove that denied read sentinels and outbound/listener
+network attempts fail while workspace/home writes and cwd succeed. Only a
+passing probe plus a clean solver process yields
+`isolation_status=valid`, `formal_isolation_evidence=true`,
+`development_only=false`, `oracle_readable=false` and
+`other_session_materials=false`; the probe digest, policy digest, backend and
+`solver_sha256` are recorded in the cell receipt and
+`native_isolation_probe.json`. Missing backends, failed probes and launch
+failures are rejected explicitly with no audit-hook or unconfined fallback;
+an unclean solver crash stays `pending` without formal evidence, and any
+observed denied-access violation is `invalid`. External commands without
+`--native-isolation` remain `pending`, `--fixture-agent` remains a labelled
+development-only fixture that cannot be combined with native isolation, and
+neither path claims model capability or product gains. Plans freeze the native
+mode (and `solver_sha256` when the plan config contains the solver command);
+run manifests bind native mode, interpreter identity and solver digest, so
+changing the mode or solver file on resume is rejected. The real-OS tests
+probe the host sandbox first and skip with the measured backend failure (for
+example nested DSH `sandbox-exec` `Operation not permitted`); rerun those tests
+outside such a nested host to exercise the actual OS confinement path.
 
 For every attempted cell, the run writes the MindIE-Agent-compatible
 `exchange/manifest.json`, `exchange/submissions/<cell>.json` and

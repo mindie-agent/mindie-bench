@@ -802,6 +802,7 @@ class IsolationEvidence:
             "feedback_leak",
             "other_task_exposed",
             "sandbox_violation",
+            "native_isolation_launch_failed",
         )
         invalid = any(
             str(self.actual_access.get(key)).lower() == "true"

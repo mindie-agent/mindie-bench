@@ -52,7 +52,7 @@ def _outcome(
         return {
             "present": False,
             "eligible": False,
-            "business_pass": None,
+            "business_pass": None,  # nosec B105 - nullable outcome field, not a secret
             "business_valid": False,
             "terminal_status": None,
             "plan_status": "planned",

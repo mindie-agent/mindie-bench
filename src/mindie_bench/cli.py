@@ -215,6 +215,11 @@ def parser():
         action="store_true",
         help="run the labelled development CPU fixture (no model or capability claim)",
     )
+    evolution_run.add_argument(
+        "--native-isolation",
+        action="store_true",
+        help="run a trusted interpreter + single-file Python solver under native OS isolation",
+    )
     evolution_run.add_argument("--judge-python", default=None)
     evolution_run.add_argument("--ledger", "--exposure-ledger", dest="ledger", type=Path)
     evolution_score = commands.add_parser(
@@ -281,6 +286,7 @@ def main(argv=None):
                 config=args.run_config,
                 solver_command=solver_command,
                 fixture_agent=args.fixture_agent,
+                native_isolation=args.native_isolation,
                 judge_python=args.judge_python,
                 ledger_path=args.ledger,
             )
@@ -460,7 +466,7 @@ def main(argv=None):
                 patch=args.patch, patch_sha256=args.patch_sha256, output=args.output,
             )
             print(json.dumps(result, ensure_ascii=False))
-            return {"completed_pass": 0, "completed_fail": 1}.get(result["terminal_status"], 2)
+            return {"completed_pass": 0, "completed_fail": 1}.get(result["terminal_status"], 2)  # nosec B105 - status map, not a secret
         elif args.command == "soundness":
             from mindie_bench.runner.soundness import check_soundness
 

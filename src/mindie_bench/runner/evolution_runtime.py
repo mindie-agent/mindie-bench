@@ -22,7 +22,7 @@ import shlex
 import shutil
 import signal
 import stat
-import subprocess
+import subprocess  # nosec B404 - fixed, pinned subprocess boundaries; never shell=True
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -31,6 +31,7 @@ from typing import Any
 
 from mindie_bench.evaluation.evolution_protocol import (
     canonical_digest,
+    is_digest,
     load_document,
     manifest_digest,
     normalize_manifest,
@@ -51,6 +52,12 @@ from mindie_bench.integrations.evolution_exchange import (
     validate_exchange_report,
     verdict_document,
     write_exchange_json,
+)
+from mindie_bench.runner.evolution_native import (
+    NativeIsolationError,
+    best_effort_solver_digest,
+    inspect_native_solver,
+    inspect_python_runtime,
 )
 
 SESSION_PROTOCOL = "mindie-bench-evolution-session/1"
@@ -235,6 +242,73 @@ def resolve_development_fixture_script() -> Path:
     return script.resolve()
 
 
+def _merge_bool_flag(
+    name: str,
+    *,
+    cli_true: bool,
+    runtime_cfg: Mapping[str, Any],
+    plan_exec: Mapping[str, Any],
+) -> bool:
+    values: list[tuple[str, bool]] = []
+    if cli_true:
+        values.append(("cli", True))
+    if name in runtime_cfg:
+        value = runtime_cfg[name]
+        if type(value) is not bool:
+            raise ValueError(f"{name} must be boolean")
+        values.append(("config", value))
+    if name in plan_exec:
+        value = plan_exec[name]
+        if type(value) is not bool:
+            raise ValueError(f"plan {name} must be boolean")
+        values.append(("plan", value))
+    if len({value for _, value in values}) > 1:
+        raise ValueError(f"{name} differs from the frozen plan execution binding")
+    return next((value for _, value in values if value), False)
+
+
+def _native_solver_binding(
+    plan_exec: Mapping[str, Any],
+    resolved_command: Sequence[str],
+    *,
+    base: Path,
+    plan_repo: Path,
+    protected_roots: Sequence[Path],
+) -> tuple[str, str]:
+    spec = inspect_native_solver(
+        resolved_command,
+        base=base,
+        repo=plan_repo,
+        protected_roots=protected_roots,
+    )
+    if "solver_sha256" in plan_exec:
+        planned_digest = plan_exec["solver_sha256"]
+        if not is_digest(planned_digest) or planned_digest != spec.solver_sha256:
+            raise ValueError("solver digest differs from the frozen plan execution binding")
+    runtime_info = inspect_python_runtime(
+        spec.interpreter,
+        repo=plan_repo,
+        protected_roots=protected_roots,
+    )
+    return spec.solver_sha256, str(runtime_info.interpreter)
+
+
+def _plan_protected_roots(plan: Mapping[str, Any]) -> tuple[Path, ...]:
+    """Return existing private task roots that sandbox grants must never expose."""
+    roots: list[Path] = []
+    task_locations = (plan.get("runtime") or {}).get("task_locations") or {}
+    if isinstance(task_locations, Mapping):
+        for locator in task_locations.values():
+            if not isinstance(locator, Mapping):
+                continue
+            raw = locator.get("root")
+            if isinstance(raw, str) and raw:
+                path = Path(raw)
+                if path.exists():
+                    roots.append(path.resolve())
+    return tuple(dict.fromkeys(roots))
+
+
 def resolve_execution(
     plan: Mapping[str, Any],
     run_config: Mapping[str, Any],
@@ -242,6 +316,7 @@ def resolve_execution(
     cli_command: object = None,
     cli_fixture: bool | None = None,
     cli_judge_python: str | None = None,
+    cli_native_isolation: bool = False,
     ledger_path: Path | None = None,
     invocation_base: Path | None = None,
 ) -> dict[str, Any]:
@@ -266,22 +341,25 @@ def resolve_execution(
     ]
     if len({tuple(tokens) for _, tokens in command_lists}) > 1:
         raise ValueError("runtime solver_command differs from the frozen plan execution binding")
-    fixture_values: list[tuple[str, bool]] = []
-    if cli_fixture:
-        fixture_values.append(("cli", True))
-    if "fixture_agent" in runtime_cfg:
-        value = runtime_cfg["fixture_agent"]
-        if type(value) is not bool:
-            raise ValueError("fixture_agent must be boolean")
-        fixture_values.append(("config", value))
-    if "fixture_agent" in plan_exec:
-        fixture_values.append(("plan", bool(plan_exec["fixture_agent"])))
-    if len({value for _, value in fixture_values}) > 1:
-        raise ValueError("fixture_agent differs from the frozen plan execution binding")
-    fixture = next((value for _, value in fixture_values if value), False)
+    fixture = _merge_bool_flag(
+        "fixture_agent",
+        cli_true=bool(cli_fixture),
+        runtime_cfg=runtime_cfg,
+        plan_exec=plan_exec,
+    )
+    native_isolation = _merge_bool_flag(
+        "native_isolation",
+        cli_true=cli_native_isolation,
+        runtime_cfg=runtime_cfg,
+        plan_exec=plan_exec,
+    )
     command = command_lists[0][1] if command_lists else None
     if fixture and command is not None:
         raise ValueError("choose either an explicit solver_command or fixture_agent, not both")
+    if fixture and native_isolation:
+        raise ValueError(
+            "native_isolation is only supported for an external single-file Python solver, not fixture_agent"
+        )
     if fixture:
         fixture_script = resolve_development_fixture_script()
         command = [sys.executable, "-B", str(fixture_script)]
@@ -290,7 +368,28 @@ def resolve_execution(
             "evolution-run requires --solver-command/--fixture-agent or frozen execution config"
         )
     base = (invocation_base or Path.cwd()).resolve()
-    resolved_command = resolve_command_paths(command, base=base, repo=Path(plan["runtime"]["repo"]))
+    plan_repo = Path(plan["runtime"]["repo"])
+    protected_roots = _plan_protected_roots(plan)
+    if native_isolation:
+        inspect_native_solver(
+            command,
+            base=base,
+            repo=plan_repo,
+            protected_roots=protected_roots,
+        )
+    resolved_command = resolve_command_paths(command, base=base, repo=plan_repo)
+    solver_sha256: str | None = None
+    native_interpreter: str | None = None
+    if native_isolation:
+        solver_sha256, native_interpreter = _native_solver_binding(
+            plan_exec,
+            resolved_command,
+            base=base,
+            plan_repo=plan_repo,
+            protected_roots=protected_roots,
+        )
+    else:
+        solver_sha256 = best_effort_solver_digest(resolved_command)
     judge_python_candidates = [
         value
         for value in (
@@ -338,6 +437,9 @@ def resolve_execution(
     return {
         "solver_command": resolved_command,
         "fixture_agent": fixture,
+        "native_isolation": native_isolation,
+        "solver_sha256": solver_sha256,
+        "native_interpreter": native_interpreter,
         "judge_python": judge_python,
         "seed_secret": seed_secret,
         "version_manifests": dict(version_manifests),
@@ -350,7 +452,11 @@ def resolve_execution(
 
 
 def resolve_command_paths(
-    command: Sequence[str], *, base: Path, repo: Path
+    command: Sequence[str],
+    *,
+    base: Path,
+    repo: Path,
+    extra_roots: Sequence[Path] = (),
 ) -> list[str]:
     """Resolve relative script/path tokens before changing subprocess cwd."""
     resolved: list[str] = []
@@ -376,7 +482,7 @@ def resolve_command_paths(
         if raw.is_absolute():
             resolved.append(str(raw))
             continue
-        for root in (Path.cwd(), base, repo):
+        for root in (Path.cwd(), base, repo, *extra_roots):
             possible = (root / raw).resolve()
             if possible.exists():
                 candidate = possible
@@ -481,7 +587,9 @@ def verify_task_runtime(
                 isinstance(item, str) for item in raw_command
             ):
                 raise TaskBindingDrift(f"task {task_id} has no runtime judge command")
-            judge_command = list(raw_command)
+            judge_command = resolve_command_paths(
+                list(raw_command), base=base_dir, repo=repo, extra_roots=(root,)
+            )
             logical = _logical_command(judge_command, root, repo, base_dir)
             if logical != binding.get("judge_command_spec"):
                 raise TaskBindingDrift(f"task {task_id} judge command changed after planning")
@@ -792,7 +900,7 @@ def run_process_bounded(
             else:  # pragma: no cover - Windows fallback
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             started = time.monotonic()
-            process = subprocess.Popen(  # noqa: S603 - argv list, no shell, pinned command
+            process = subprocess.Popen(  # noqa: S603  # nosec B603 - argv list, no shell
                 list(command),
                 cwd=cwd,
                 env=dict(env),
@@ -1275,7 +1383,7 @@ def judge_plan_cell(
         }
     status = report.get("terminal_status") or report.get("status")
     status_map = {
-        "completed_pass": "completed_pass",
+        "completed_pass": "completed_pass",  # nosec B105 - status key, not a secret
         "completed_fail": "completed_fail",
         "infra_failed": "infra_failed",
         "unknown": "unknown",
@@ -1490,7 +1598,7 @@ def _audit_worker_predictions(
     executable_dir = Path(sys.executable).resolve().parent
     env = clean_environment(home=home, executable_dir=executable_dir)
     try:
-        process = subprocess.run(  # noqa: S603 - fixed interpreter and built-in worker source
+        process = subprocess.run(  # noqa: S603  # nosec B603 - fixed interpreter/worker
             [
                 sys.executable,
                 "-I",
@@ -1541,7 +1649,7 @@ def _fallback_engineering_judge(
     if not fixed or len({json.dumps(item, sort_keys=True) for item in fixed}) != len(fixed):
         raise RuntimeError("empty or repeated regression cases")
     task_name = str(task_runtime.get("judge_task") or binding.get("judge_task") or "")
-    rng = random.Random(  # noqa: S311 - deterministic SHA-256 seeded sampling, not crypto
+    rng = random.Random(  # noqa: S311  # nosec B311 - SHA-256 seeded deterministic sampling
         hashlib.sha256(seed_bytes + task_name.encode("utf-8")).digest()
     )
     hidden = [oracle["_trace"](value) for value in rng.sample(range(1 << 31), 24)]
@@ -1658,6 +1766,7 @@ def stage_version_snapshot_readback(
 __all__ = [
     "COMMAND_JUDGE_PROTOCOL",
     "SESSION_PROTOCOL",
+    "NativeIsolationError",
     "SeedCommitmentError",
     "TaskBindingDrift",
     "VersionBindingError",

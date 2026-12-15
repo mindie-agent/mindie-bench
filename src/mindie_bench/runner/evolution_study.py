@@ -46,6 +46,17 @@ from mindie_bench.evaluation.evolution_protocol import (
     write_knowledge_snapshot,
 )
 from mindie_bench.io import read_json, write_json
+from mindie_bench.runner.evolution_native import (
+    NativeCellIsolation,
+    NativeIsolationError,
+    build_native_grants,
+    collect_denied_probe_paths,
+    inspect_native_solver,
+    inspect_python_runtime,
+    native_sandbox_launch_failure_in,
+    native_sandbox_violation_in,
+    run_native_isolation_probe,
+)
 from mindie_bench.runner.evolution_runtime import (
     SESSION_PROTOCOL,
     TaskBindingDrift,
@@ -96,10 +107,6 @@ def _public_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _entry_identity(entry: Mapping[str, Any]) -> str:
-    return str(entry.get("identity") or "")
-
-
 def _execution_provenance(
     execution: Mapping[str, Any], *, include_mode: bool = True
 ) -> dict[str, Any]:
@@ -110,10 +117,69 @@ def _execution_provenance(
         "production_claim": False if fixture else None,
         "label": execution.get("provenance_label")
         or ("development_cpu_fixture" if fixture else "external_solver"),
+        "native_isolation": bool(execution.get("native_isolation")),
+        "solver_sha256": execution.get("solver_sha256"),
     }
     if include_mode:
         return {"mode": execution["mode"], **record}
     return record
+
+
+def _classify_native_process(process: dict[str, Any]) -> tuple[bool, bool, bool]:
+    """Return ``(launch_failure, clean_exit, sandbox_violation)`` for a solver run."""
+    stderr = process["stderr_bytes"]
+    launch_failure = bool(
+        process.get("spawn_error") or native_sandbox_launch_failure_in(stderr)
+    )
+    violation = False
+    if launch_failure:
+        process["spawn_error"] = "native_isolation_launch_failed"
+    elif (
+        int(process["returncode"]) != 0
+        and not bool(process["timed_out"])
+        and native_sandbox_violation_in(stderr)
+    ):
+        violation = True
+    clean = (
+        not launch_failure
+        and not bool(process["timed_out"])
+        and int(process["returncode"]) == 0
+    )
+    return launch_failure, clean, violation
+
+
+def _native_access_record(
+    native: Mapping[str, Any], *, sandbox_violation: bool, public_modified: bool
+) -> tuple[list[str], dict[str, Any]]:
+    issues: list[str] = []
+    clean = (
+        native.get("process_clean") is True
+        and native.get("launch_failure") is not True
+        and native.get("probe_passed") is True
+    )
+    if native.get("launch_failure"):
+        issues.append("native_isolation_launch_failed")
+    elif not clean:
+        issues.append("native_solver_unclean_exit")
+    formal = bool(clean and not sandbox_violation and not public_modified)
+    access = {
+        "oracle_readable": False,
+        "other_session_materials": False,
+        "process_confinement": "native_os_sandbox",
+        "observed_process_confinement": "native_os_sandbox",
+        "confinement_evidence": "host_verified_native_sandbox_probe",
+        "formal_isolation_evidence": formal,
+        "development_only": False,
+        "evidence_scope": "formal" if clean else "incomplete",
+        "native_isolation": True,
+        "native_probe_passed": bool(native.get("probe_passed")),
+        "native_probe_digest": native.get("probe_digest"),
+        "native_policy_digest": native.get("policy_digest"),
+        "native_grants_digest": native.get("grants_digest"),
+        "native_sandbox_backend": native.get("backend"),
+        "solver_sha256": native.get("solver_sha256"),
+    }
+    return issues, access
 
 
 def _store_digest(path: Path) -> str:
@@ -233,6 +299,9 @@ class EvolutionRunner:
             {
                 "solver_command": self.execution["solver_command"],
                 "fixture_agent": self.execution["fixture_agent"],
+                "native_isolation": bool(self.execution.get("native_isolation")),
+                "solver_sha256": self.execution.get("solver_sha256"),
+                "native_interpreter": self.execution.get("native_interpreter"),
                 "judge_python": self.execution["judge_python"],
                 "provenance_label": self.execution.get("provenance_label"),
             }
@@ -255,6 +324,9 @@ class EvolutionRunner:
                 "execution": {
                     "mode": self.execution["mode"],
                     "fixture_agent": self.execution["fixture_agent"],
+                    "native_isolation": bool(self.execution.get("native_isolation")),
+                    "solver_sha256": self.execution.get("solver_sha256"),
+                    "native_interpreter": self.execution.get("native_interpreter"),
                     "provenance_label": self.execution.get("provenance_label"),
                     "solver_command": self.execution["solver_command"],
                     "judge_python": self.execution["judge_python"],
@@ -957,6 +1029,185 @@ class EvolutionRunner:
             request["required_metrics"] = list(task.get("required_metrics") or [])
         return request
 
+    def _task_roots(self) -> tuple[Path, ...]:
+        roots = [Path(str(task["root"])).resolve() for task in self.runtime_tasks.values()]
+        return tuple(dict.fromkeys(roots))
+
+    def _reject_native_cell(
+        self,
+        cell: Mapping[str, Any],
+        binding: Mapping[str, Any],
+        exc: Exception,
+    ) -> None:
+        reason = f"native_isolation_rejected:{exc}"
+        receipt = self._blocked_receipt(cell, reason=reason, binding=binding)
+        evidence = IsolationEvidence(
+            session_id=cell["cell_id"],
+            plan_sha256=self.plan["plan_sha256"],
+            purpose=cell["purpose"],
+            authorization={
+                "native_isolation": True,
+                "solver_sha256": self.execution.get("solver_sha256"),
+            },
+            actual_access={
+                "oracle_readable": "unknown",
+                "other_session_materials": "unknown",
+                "process_confinement": "unavailable",
+                "observed_process_confinement": "none",
+                "confinement_evidence": "native_isolation_unverified",
+                "formal_isolation_evidence": False,
+                "development_only": False,
+                "evidence_scope": "unverified",
+                "native_isolation": True,
+                "solver_sha256": self.execution.get("solver_sha256"),
+                "failure": str(exc),
+            },
+            persistent_write={"solver_write": False},
+            feedback={"returned_to_learner": False},
+            issues=["native_isolation_unverified"],
+        )
+        receipt["isolation"] = evidence.receipt()
+        receipt["isolation_status"] = receipt["isolation"]["status"]
+        receipt["native_isolation_rejected"] = True
+        self._write_receipt(cell, receipt)
+        if cell.get("produces_update"):
+            self._record_update_for_cell(
+                cell,
+                self.update_by_id[cell["produces_update"]],
+                receipt,
+                request=None,
+                response=None,
+                cell_dir=self._cell_dir(cell),
+            )
+        self.warnings.append(f"{cell['cell_id']}:native_isolation_rejected:{exc}")
+
+    def _prepare_native_cell(
+        self,
+        cell: Mapping[str, Any],
+        cell_dir: Path,
+        workspace: Path,
+        solver_home: Path,
+        solver_env: Mapping[str, str],
+    ) -> NativeCellIsolation:
+        protected = self._task_roots()
+        try:
+            spec = inspect_native_solver(
+                self.execution["solver_command"],
+                base=self.base_dir,
+                repo=self.repo,
+                protected_roots=protected,
+            )
+            runtime = inspect_python_runtime(
+                spec.interpreter,
+                repo=self.repo,
+                protected_roots=protected,
+            )
+        except (ValueError, NativeIsolationError) as exc:
+            raise NativeIsolationError(str(exc)) from exc
+        expected_sha = self.execution.get("solver_sha256")
+        if expected_sha is not None and spec.solver_sha256 != expected_sha:
+            raise NativeIsolationError("solver file changed after execution binding")
+        expected_interpreter = self.execution.get("native_interpreter")
+        if expected_interpreter is not None and str(spec.interpreter) != expected_interpreter:
+            raise NativeIsolationError("trusted interpreter changed after execution binding")
+        grants = build_native_grants(
+            spec,
+            runtime,
+            workspace=workspace,
+            home=solver_home,
+            cell_dir=cell_dir,
+            repo=self.repo,
+            protected_roots=protected,
+        )
+        denied_paths = collect_denied_probe_paths(
+            repo=self.repo,
+            runtime_tasks=self.runtime_tasks,
+            current_task_id=cell["task_id"],
+            output=self.output,
+        )
+        return run_native_isolation_probe(
+            grants=grants,
+            spec=spec,
+            runtime=runtime,
+            workspace=workspace,
+            home=solver_home,
+            cell_dir=cell_dir,
+            env=solver_env,
+            timeout_sec=float(cell["timeout_sec"]),
+            denied_paths=denied_paths,
+        )
+
+    def _run_solver_process(
+        self,
+        cell: Mapping[str, Any],
+        cell_dir: Path,
+        workspace: Path,
+        solver_command: Sequence[str],
+        request_bytes: bytes,
+        binding: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        solver_home = cell_dir / "home"
+        solver_home.mkdir(mode=0o700)
+        native_ctx: NativeCellIsolation | None = None
+        solver_confinement = False
+        if self.execution.get("native_isolation"):
+            native_executable = self.execution.get("native_interpreter")
+            executable_dir = Path(str(native_executable)).parent if native_executable else None
+            solver_env = clean_environment(home=solver_home, executable_dir=executable_dir)
+            try:
+                native_ctx = self._prepare_native_cell(
+                    cell, cell_dir, workspace, solver_home, solver_env
+                )
+            except NativeIsolationError as exc:
+                self._reject_native_cell(cell, binding, exc)
+                raise
+            run_command = list(native_ctx.solver_command)
+        else:
+            run_command, solver_confinement = wrap_solver_command(solver_command)
+            executable_dir = (
+                Path(run_command[0]).resolve().parent
+                if run_command and Path(run_command[0]).is_absolute()
+                else None
+            )
+            solver_env = clean_environment(home=solver_home, executable_dir=executable_dir)
+        solver_started = time.monotonic()
+        try:
+            process = run_process_bounded(
+                run_command,
+                cwd=workspace,
+                stdin_bytes=request_bytes,
+                timeout_sec=float(cell["timeout_sec"]),
+                stdout_path=cell_dir / "solver.stdout",
+                stderr_path=cell_dir / "solver.stderr",
+                env=solver_env,
+            )
+        except OSError as exc:
+            process = {
+                "returncode": 127,
+                "timed_out": False,
+                "elapsed_sec": time.monotonic() - solver_started,
+                "stdout_bytes": b"",
+                "stderr_bytes": str(exc).encode("utf-8"),
+                "spawn_error": str(exc),
+            }
+        solver_elapsed = float(process["elapsed_sec"])
+        launch_failure = False
+        clean = False
+        sandbox_violation = False
+        if native_ctx is not None:
+            launch_failure, clean, sandbox_violation = _classify_native_process(process)
+        elif solver_confinement:
+            sandbox_violation = sandbox_violation_in(process["stderr_bytes"])
+        return {
+            "process": process,
+            "elapsed": solver_elapsed,
+            "solver_confinement": solver_confinement,
+            "sandbox_violation": sandbox_violation,
+            "native_ctx": native_ctx,
+            "native_launch_failure": launch_failure,
+            "native_clean": clean,
+        }
+
     def _execute_cell(self, cell: Mapping[str, Any]) -> None:
         if cell["phase"] in POST_PHASES and self.stage_closure is None:
             raise RuntimeError("post-learning cell reached before blind stage closure")
@@ -1029,39 +1280,16 @@ class EvolutionRunner:
             raise
         request_bytes = json.dumps(request, sort_keys=True, ensure_ascii=False).encode("utf-8")
         solver_command = self.execution["solver_command"]
-        run_command, solver_confinement = wrap_solver_command(solver_command)
-        solver_home = cell_dir / "home"
-        solver_home.mkdir(mode=0o700)
-        executable_dir = (
-            Path(run_command[0]).resolve().parent
-            if run_command and Path(run_command[0]).is_absolute()
-            else None
+        solver_outcome = self._run_solver_process(
+            cell, cell_dir, workspace, solver_command, request_bytes, binding
         )
-        solver_env = clean_environment(home=solver_home, executable_dir=executable_dir)
-        solver_started = time.monotonic()
-        try:
-            process = run_process_bounded(
-                run_command,
-                cwd=workspace,
-                stdin_bytes=request_bytes,
-                timeout_sec=float(cell["timeout_sec"]),
-                stdout_path=cell_dir / "solver.stdout",
-                stderr_path=cell_dir / "solver.stderr",
-                env=solver_env,
-            )
-        except OSError as exc:
-            process = {
-                "returncode": 127,
-                "timed_out": False,
-                "elapsed_sec": time.monotonic() - solver_started,
-                "stdout_bytes": b"",
-                "stderr_bytes": str(exc).encode("utf-8"),
-                "spawn_error": str(exc),
-            }
-        solver_elapsed = float(process["elapsed_sec"])
-        sandbox_violation = bool(
-            solver_confinement and sandbox_violation_in(process["stderr_bytes"])
-        )
+        process = solver_outcome["process"]
+        solver_elapsed = float(solver_outcome["elapsed"])
+        solver_confinement = bool(solver_outcome["solver_confinement"])
+        sandbox_violation = bool(solver_outcome["sandbox_violation"])
+        native_ctx = solver_outcome["native_ctx"]
+        native_launch_failure = bool(solver_outcome["native_launch_failure"])
+        native_clean = bool(solver_outcome["native_clean"])
         public_modified = False
         submit_result: dict[str, Any] = {
             "status": "no_delivery",
@@ -1101,7 +1329,11 @@ class EvolutionRunner:
         artifact_digest = submit_result.get("artifact_digest")
         timed_out = bool(process["timed_out"])
         judge_result: dict[str, Any] | None = None
-        if submit_result.get("status") == "delivered" and artifact_bytes is not None:
+        if (
+            submit_result.get("status") == "delivered"
+            and artifact_bytes is not None
+            and not native_launch_failure
+        ):
             seed = seed_bytes_for(self.plan, cell)
             judge_result = judge_plan_cell(
                 plan=self.plan,
@@ -1199,6 +1431,18 @@ class EvolutionRunner:
         except Exception as exc:  # preserve business verdict; record auxiliary warning
             self.warnings.append(f"{cell['cell_id']}:exchange:{type(exc).__name__}:{exc}")
             exchange_info = {"error": str(exc)}
+        native_info: dict[str, Any] | None = None
+        if native_ctx is not None:
+            native_info = {
+                "solver_sha256": native_ctx.solver_sha256,
+                "backend": native_ctx.backend,
+                "probe_digest": native_ctx.probe_digest,
+                "policy_digest": native_ctx.policy_digest,
+                "grants_digest": native_ctx.grants_digest,
+                "probe_passed": native_ctx.probe_record.get("passed") is True,
+                "process_clean": native_clean,
+                "launch_failure": native_launch_failure,
+            }
         isolation = self._isolation_receipt(
             cell,
             version=version,
@@ -1212,6 +1456,7 @@ class EvolutionRunner:
             injected=injected,
             sandbox_violation=sandbox_violation,
             solver_confinement=solver_confinement,
+            native=native_info,
         )
         usage = response.get("usage") or {}
         input_tokens, output_tokens = _usage_tokens(usage)
@@ -1303,6 +1548,9 @@ class EvolutionRunner:
                     "judge_isolation_mode": judge_isolation_mode or ("official_cpu_judge" if judge_result else None),
                     "judge_fallback_reason": judge_fallback_reason,
                     "solver_status": response["status"],
+                    "native_isolation": bool(native_ctx),
+                    "solver_sha256": self.execution.get("solver_sha256"),
+                    "native_isolation_backend": native_ctx.backend if native_ctx else None,
                 },
                 "provenance": _execution_provenance(self.execution),
             }
@@ -1334,6 +1582,7 @@ class EvolutionRunner:
         injected: Mapping[str, Any] | None,
         sandbox_violation: bool,
         solver_confinement: bool,
+        native: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         issues: list[str] = []
         if public_modified:
@@ -1343,7 +1592,16 @@ class EvolutionRunner:
         if sandbox_violation:
             issues.append("sandbox_violation")
         development_fixture = bool(self.execution.get("fixture_agent"))
-        if solver_confinement and development_fixture:
+        if native is not None:
+            native_issues, access = _native_access_record(
+                native,
+                sandbox_violation=sandbox_violation,
+                public_modified=public_modified,
+            )
+            for issue in native_issues:
+                if issue not in issues:
+                    issues.append(issue)
+        elif solver_confinement and development_fixture:
             # The development fixture keeps its explicitly non-production flow,
             # but the audit hook is labelled development-only and is never
             # recorded as formal host isolation evidence.
@@ -2203,6 +2461,7 @@ def run_evolution_plan(
     config: object = None,
     solver_command: object = None,
     fixture_agent: bool = False,
+    native_isolation: bool = False,
     judge_python: str | None = None,
     ledger_path: Path | None = None,
 ) -> dict[str, Any]:
@@ -2219,6 +2478,7 @@ def run_evolution_plan(
         cli_command=solver_command,
         cli_fixture=fixture_agent or None,
         cli_judge_python=judge_python,
+        cli_native_isolation=native_isolation,
         ledger_path=ledger_path,
         invocation_base=invocation_base,
     )

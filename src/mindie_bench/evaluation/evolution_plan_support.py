@@ -182,6 +182,12 @@ def _normalize_command(
             path = Path(token)
         except (OSError, ValueError):
             return token
+        if not path.is_absolute() and not token.startswith("-"):
+            for root in (repo, base_dir, task_root):
+                candidate = root / path
+                if candidate.exists():
+                    path = candidate.resolve()
+                    break
         if path.is_absolute():
             resolved = path.resolve()
             for prefix, marker in (
@@ -274,7 +280,18 @@ def resolve_task(
     instructions_sha256 = sha256_bytes(instructions.strip().encode("utf-8"))
     judge_dir = root / "judge.py"
     has_judge = judge_dir.is_file() and not judge_dir.is_symlink()
-    judge_kind = get_alias(raw, ("judge_kind", "kind"), "auto")
+    judge_kind = raw.get("judge_kind")
+    if judge_kind is None and raw.get("kind") in {
+        "field_cpu",
+        "engineering_cpu",
+        "cpu_engineering",
+        "command",
+        "external_command",
+        "auto",
+    }:
+        judge_kind = raw.get("kind")
+    if judge_kind is None:
+        judge_kind = "auto"
     if judge_kind in {"field_cpu", "engineering_cpu", "cpu_engineering"}:
         judge_kind = "cpu_engineering"
     elif judge_kind in {"command", "external_command"}:
@@ -893,6 +910,7 @@ def audit_sources(
         exposure_raw.get("caps")
         or exposure_raw.get("limits")
         or config.get("exposure_caps")
+        or config.get("source_exposure_caps")
         or {}
     )
     if not isinstance(caps_raw, Mapping):
@@ -907,6 +925,8 @@ def audit_sources(
         exposure_raw.get("used")
         or exposure_raw.get("current_usage")
         or exposure_raw.get("prior_usage")
+        or config.get("exposure_used")
+        or config.get("source_usage")
         or {}
     )
     if not isinstance(used_raw, Mapping):
@@ -1433,8 +1453,8 @@ def normalize_diagnostics(
         enabled = [str(item) for item in raw]
         config = {
             "same_version_rerun": any(item in enabled for item in ("same_version_rerun", "rerun")),
-            "direct_auto": "direct_auto" in enabled,
-            "direct_human": "direct_human" in enabled,
+            "direct_auto": any(item in enabled for item in ("direct_auto", "auto", "direct")),
+            "direct_human": any(item in enabled for item in ("direct_human", "human")),
         }
     elif isinstance(raw, Mapping):
         config = dict(raw)

@@ -187,7 +187,7 @@ def _normalize_si_pairs(
             raise PlanValidationError(f"pair {pair_id} requires base and near_dev tasks")
         base_id = _add_task_ref(raw_tasks, base_raw, field_name="pair.base")
         near_id = _add_task_ref(raw_tasks, near_raw, field_name="pair.near_dev")
-        self_raw = get_alias(raw, ("self_task", "retest_task"), base_raw)
+        self_raw = get_alias(raw, ("self_task", "retest_task", "self"), base_raw)
         self_id = _add_task_ref(raw_tasks, self_raw, field_name="pair.self_task")
         if near_id in {base_id, self_id}:
             raise PlanValidationError(
@@ -1368,7 +1368,49 @@ def _normalize_budget(
     return budget
 
 
-def _normalize_execution(loaded: Mapping[str, Any]) -> dict[str, Any]:
+def _normalize_native_execution(
+    execution: dict[str, Any],
+    raw: Mapping[str, Any],
+    loaded: Mapping[str, Any],
+    command_tokens: Sequence[str] | None,
+    *,
+    repo: Path,
+    base_dir: Path,
+    protected_roots: Sequence[Path],
+) -> None:
+    value = get_alias(raw, ("native_isolation",), loaded.get("native_isolation"))
+    if value is None:
+        return
+    if type(value) is not bool:
+        raise PlanValidationError("native_isolation must be a boolean")
+    execution["native_isolation"] = value
+    if not value:
+        return
+    if execution.get("fixture_agent"):
+        raise PlanValidationError("fixture_agent cannot be combined with native_isolation")
+    if command_tokens is None:
+        return
+    from mindie_bench.runner.evolution_native import inspect_native_solver
+
+    try:
+        solver_spec = inspect_native_solver(
+            command_tokens,
+            base=base_dir,
+            repo=repo,
+            protected_roots=protected_roots,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise PlanValidationError(f"invalid native_isolation solver binding: {exc}") from exc
+    execution["solver_sha256"] = solver_spec.solver_sha256
+
+
+def _normalize_execution(
+    loaded: Mapping[str, Any],
+    *,
+    repo: Path,
+    base_dir: Path,
+    protected_roots: Sequence[Path] = (),
+) -> dict[str, Any]:
     execution_candidate = loaded.get("execution")
     raw: Mapping[str, Any] = (
         dict(execution_candidate)
@@ -1379,21 +1421,31 @@ def _normalize_execution(loaded: Mapping[str, Any]) -> dict[str, Any]:
     command = get_alias(raw, ("solver_command", "agent_command"))
     if command is None:
         command = get_alias(loaded, ("solver_command", "agent_command"))
+    command_tokens: list[str] | None = None
     if command is not None:
         if isinstance(command, str):
-            tokens = shlex.split(command)
+            command_tokens = shlex.split(command)
         elif isinstance(command, list) and all(isinstance(item, str) for item in command):
-            tokens = list(command)
+            command_tokens = list(command)
         else:
             raise PlanValidationError("solver_command must be a string or string list")
-        if not tokens:
+        if not command_tokens:
             raise PlanValidationError("solver_command cannot be empty")
-        execution["solver_command"] = command if isinstance(command, str) else tokens
+        execution["solver_command"] = command if isinstance(command, str) else command_tokens
     fixture = get_alias(raw, ("fixture_agent", "fixture"), loaded.get("fixture_agent"))
     if fixture is not None:
         if type(fixture) is not bool:
             raise PlanValidationError("fixture_agent must be a boolean")
         execution["fixture_agent"] = fixture
+    _normalize_native_execution(
+        execution,
+        raw,
+        loaded,
+        command_tokens,
+        repo=repo,
+        base_dir=base_dir,
+        protected_roots=protected_roots,
+    )
     judge_python = get_alias(raw, ("judge_python",), loaded.get("judge_python"))
     if judge_python is not None:
         if not isinstance(judge_python, str) or not judge_python:
@@ -1511,7 +1563,13 @@ def build_evolution_plan(
     learning_source_raw = get_alias(
         loaded, ("learning_source", "learning_mode"), "controlled_injection"
     )
-    learning_source = str(learning_source_raw)
+    learning_source = {
+        "native": "agent_native",
+        "agent": "agent_native",
+        "controlled": "controlled_injection",
+        "injection": "controlled_injection",
+        "manual": "human",
+    }.get(str(learning_source_raw).lower(), str(learning_source_raw))
     if learning_source not in _LEARNING_SOURCES:
         raise PlanValidationError(f"unknown learning_source: {learning_source!r}")
     mutable_raw = get_alias(loaded, ("mutable", "mutable_components"), ["knowledge_append"])
@@ -1769,7 +1827,16 @@ def build_evolution_plan(
         "evidence_kind": evidence_kind,
         "learning_source": learning_source,
         "base_knowledge": normalize_base_knowledge(loaded),
-        "execution": _normalize_execution(loaded),
+        "execution": _normalize_execution(
+            loaded,
+            repo=repo,
+            base_dir=base_dir,
+            protected_roots=tuple(
+                Path(str(locator["root"])).resolve()
+                for locator in task_runtime.values()
+                if isinstance(locator, Mapping) and locator.get("root")
+            ),
+        ),
         "mutable_components": mutable,
         "model": loaded.get("model"),
         "target": loaded.get("target"),
