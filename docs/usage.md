@@ -507,3 +507,257 @@ Parquet readback leave no published output directory. This command does not
 upload anything or restore a private value removed by the redactor.
 The SDK redaction worker runs in a bounded subprocess. Keep private raw
 inputs separate from the export and verify the destination before any upload.
+
+## Three-layer evolution protocol (SI / RSI / retention / growth)
+
+`evolution-plan`, `evolution-run` and `evolution-score` implement the RFC v0.10
+protocol without changing `task-plan`, `task-metrics`, `run`, `compare` or the
+formal acceptance denominator. Level 0 remains on the existing commands. The
+new commands evaluate only MindIE-Agent through a public host/solver contract
+and the offline JSON exchange format (`BenchmarkSpec`, `CaseSpec`,
+`CaseAssignment`, `Submission`, `CaseVerdict`); no Agent-private module is
+imported. Bench never selects versions or deploys: those product powers stay
+on the MindIE-Agent side, while Bench freezes plans, records public solver
+exchange and recomputes evidence.
+
+### Plan, execute, score
+
+```sh
+uv run mindie-bench evolution-plan --config study.json --output runs/plan.json
+uv run mindie-bench evolution-run --plan runs/plan.json --output runs/run \
+  --solver-command '/absolute/python /absolute/solver.py'
+uv run mindie-bench evolution-score --plan runs/plan.json --run runs/run \
+  --revocations runs/revocations.json --output runs/score
+```
+
+`evolution-plan` writes a new immutable plan file (or a new directory containing
+`plan.json`), refusing overwrite. Its semantic digest excludes creation time,
+output path and private runtime paths, so the same configuration and task
+contents produce the same `plan_sha256`/`plan_digest`; editing any semantic
+field or using the frozen plan for a different task/version manifest fails
+verification.
+
+The JSON configuration supports `study_kind` (`si`, `rsi`, `retention`,
+`growth`), optional `tasks`, `pairs` (SI), `rsi` (`d1`, `d2`, `eval_tasks`,
+`eval_repetitions`), `retention` (`candidate`, `parent`, `anchor`, `domains`,
+`thresholds`, `continuous_metrics`, `hard_limits`) and `growth` (`candidate`,
+`parent`, `tasks`, `min_gain`, `families`). Legacy TOML
+`mindie-bench/evolution-study/1` with `pairs[].base`/`near_dev` also works; the
+example from Appendix A expands to 15 main sessions (3 chains × S/A0/A1/B0/B1,
+900 s each = 3 h 45 min). Enabling all three development diagnostics adds 9
+sessions for 24 total (6 h).
+
+Each task names a `locator` (repository-relative, e.g.
+`benchmarks/engineering/field/service-90`) and, for formal studies, explicit
+`sources` with `source_id`, `task_family`, `lineage_resolved`, linked
+`task_ids`, optional `related_asset_ids`/`media_source_id`/`content_sha256`,
+`purpose` and `exposure_cap`. Learning (`learn`), migration, `rsi_d1`,
+`rsi_d2`, `rsi_eval`, retention, growth and diagnostic/publish sources are
+mutually exclusive; related, derivative, media or duplicate source material
+crossing purposes is rejected before freeze. Each protected source registers a
+cap. `exposure.used` or a persistent `--exposure-ledger` file is checked during
+planning; `evolution-run` atomically reserves one use per screening ID before
+dispatch. Retrying the same screening ID is idempotent; another screening ID
+cannot consume an exhausted group, including when only 1 of 10 exhausted groups
+is replaced.
+
+Scoring families are frozen in `scoring.families` (positive weights summing to
+1; required for growth) with `scoring.task_families` when task fields do not
+carry the family. Thresholds (`min_gain`, `min_si_gain`, `min_e2e_gain`,
+`min_rsi_gain`, `min_strategy_gain`, `non_inferiority`, `confidence`,
+`coverage_required`, `claim_mode`) are frozen with the plan. `versions`
+contains frozen manifests (or `manifest_path` files whose bytes must still
+match the planned digest at dispatch and load time); generated learning
+versions deliberately have no pre-filled child digest and are bound only by a
+verified `UpdateReceipt` produced after a passing learning session.
+
+### Public session and offline exchange contract
+
+`evolution-run` creates a fresh private workspace per planned cell, stages only
+the current task's public files (read-only except `solution.py`), and invokes
+the configured solver/agent command with a JSON request on stdin:
+
+```json
+{
+  "protocol": "mindie-bench-evolution-session/1",
+  "session_id": "<opaque digest>",
+  "task": {"instruction": "...", "public_files": [{"name": "solution.py", "sha256": "..."}], "workspace": "."},
+  "version": {"version_id": "...", "manifest_digest": "...", "knowledge_entries": [{"title": "...", "body": "...", "conditions": {}}]},
+  "injected_experience": null,
+  "budget": {"timeout_sec": 900.0}
+}
+```
+
+The solver returns a JSON line on stdout (for example
+`{"status":"delivered","final_answer":"...","usage":{...}}`) and submits
+`solution.py` in its working directory. No judge record, hidden input, other
+session result or credential is placed in the request or environment. Python
+single-file solvers are additionally confined with a Python audit hook in
+development mode only; it is labelled `development_only=true` and
+`formal_isolation_evidence=false` and is never formal isolation evidence or a
+product conclusion. A solver that tries to read outside the task workspace or
+launch another process gets an `invalid` isolation receipt even when the audit
+hook is development-only. An external command with no host access-confinement
+evidence is not marked `host_controlled` and does not claim
+`oracle_readable=false` or `other_session_materials=false`: those fields are
+`unknown`, `isolation_status` is `pending`, and that cell/update is refused for
+the formal eligible denominator and version updates. Any host-observed
+unauthorized access (public fixture modification, persistent write, or audit-hook
+sandbox violation) takes precedence and produces `invalid`; missing evidence is
+never inferred from solver output. `--fixture-agent` is an explicitly
+labelled development CPU fixture (`development_fixture=true`,
+`label=development_cpu_fixture`, `production_claim=false` in the run manifest,
+per-cell receipts, run summary and score report); it is not a MindIE-Agent
+model result and the report records `model_calls=0`. The fixture script is
+repository-only at `tests/fixtures/evolution/evolution_fixture_agent.py` and is
+never included in the production package or wheel. Runtime resolution is fixed
+to that source-checkout path: it is not loaded from the current working
+directory, the plan's repository binding or an installed package layout. If
+the fixed file is absent (for example in an installed wheel), `evolution-run`
+fails closed with a fixture-unavailable error instead of falling back; real
+external solvers passed through `--solver-command` keep working. Its real
+judge verdicts are still recorded, and every report shows the fixture label.
+The independent judge runs the pinned `tasks/cpu_challenges/judge.py` on
+service/engineering tasks, or the task's pinned command judge. If nested
+`sandbox-exec` is unavailable, the development runtime falls back to a Python
+audit-hook worker and records that fallback in the receipt, warnings and logs;
+it never converts missing evidence into a pass.
+The fixture path keeps its development plumbing flow under the explicitly
+labelled development-only audit hook, but its receipts and reports remain
+`production_claim=false` and cannot be used as formal isolation evidence or
+product conclusions.
+
+For every attempted cell, the run writes the MindIE-Agent-compatible
+`exchange/manifest.json`, `exchange/submissions/<cell>.json` and
+`exchange/reports/<cell>.json`. `evolution-score` computes canonical
+`mindie-ascend-*` digests and rejects malformed or identity-mismatched exchange
+records. `--solver-command` may point to any public host adapter or MindIE-Agent
+entry point; Bench never imports Agent internals.
+
+Each cell emits a receipt bound to the plan digest, cell identity, task digest,
+judge digest, input/seed commitment, version binding, isolation receipt,
+cost/metering, business terminal state and exchange digest. `infra_failed`,
+`unknown` and `blocked` remain explicit; post-verdict cleanup/metering warnings
+never overwrite a judge-confirmed terminal state. Resume/re-running the same
+output reconciles receipt hashes and update receipts: completed cells are
+reused, conflicting duplicates are rejected, and an interrupted attempt marker
+becomes `unknown` rather than being retried automatically.
+
+Learning updates emit `UpdateReceipt` records with `status` one of `updated`,
+`no_change`, `failed`, `blocked`, `source` matching the planned learning source
+(`controlled_injection`, `agent_native` or `human`), authorized changes,
+before/after digests, independent snapshot readback, task cost and learning
+cost separately. Identical update-ID replay returns the original receipt;
+different content under the same ID is rejected. A native/performance update
+without required evidence is `blocked`; a controlled experience offered as a
+substitute is rejected as `update_source_mismatch`, preserving the seed result
+without creating a candidate. Experience identity uses normalized body,
+applicable conditions and source digest, never the title; same-title entries
+with different conditions stay independent, while conflicting conditions are
+isolated.
+
+In RSI plans all D₁/D₂ learning cells and update receipts settle before a
+written `stage_closure.json` locks four-version availability and missing
+reasons; only then are `T_eval` cells dispatched. Source overlap between D₁,
+D₂ and T_eval is rejected when freezing the plan.
+
+### Recomputable scoring and adjudication
+
+`evolution-score` reads a run directory or an explicit receipts/updates JSON
+document (plus `--revocations` and `--stage-closure`), strictly separates
+business terminal states from isolation/binding/revocation eligibility, and
+recomputes:
+
+- **SI** (`si`): W/L/P/F and N, `new_pass_rate`, `regression_rate`, conditional
+  `delta_si` (macro research main, labeled with `learning_source`), micro
+  reference, planned pair coverage, per-family details, A-retest `delta_self`,
+  planned delivery denominators for both versions, and `delta_e2e`. Blocked
+  learning updates keep all planned new-task opportunities in the denominator.
+  Same-version rerun flip rate and direct auto/human experience diagnostics are
+  reported separately and never change main scores or planned delivery.
+- **RSI** (`rsi`): complete-chain rate, four-version quartet coverage, raw
+  mean scores for V₀/V₁/V₂¹/V₂⁰, first-round gain, Δ₁, Δ₀, ΔRSI (macro and
+  micro), headroom normalized gains, direction/threshold/strategy conditions,
+  per-version planned delivery, blind closure, experience-swap source and usage
+  effects, and same-material learning-strategy triples.
+- **Retention** (`retention`): per-reference (parent and each domain anchor)
+  W/L/P/F, regression rate `L/N`, retention `P/(P+L)`, loss `L/(P+L)`,
+  comparable coverage, unverified original successes, per-domain worst case,
+  critical failures (including both-failed capability gaps), hard limits,
+  continuous metric regressions (higher-is-better, lower-is-better and absolute
+  error with tolerances), and absolute-only new domains. The verdict is
+  `BLOCK` > `HOLD` > `CLEAR`; over-limit continuous metrics or losses are
+  `HOLD` until independent recheck (`reconfirmed`/`recheck.confirmed`) and then
+  `BLOCK`. Growth cannot offset a retention failure.
+- **Growth** (`growth`): task-equal, business-weighted Product Gain,
+  completeness requirement, critical failures and `min_gain` comparison
+  against the same plan. Missing pairs produce `HOLD`, never zero-filled pass.
+- **Costs** (`costs`): observed wall/card/token/USD sums plus missing-cell
+  lower-bound flags, separated by learning, update, migration/eval, retention,
+  growth, diagnostics and total. Diagnostics are excluded from main-experiment
+  cost and scores but included in total cost.
+
+The JSON report is private evidence; the Markdown report is redacted (no
+absolute private paths, seeds or hidden feedback). Revocation records
+(`revocations` / `--revocations`) accept affected session/cell/receipt/evidence
+IDs, chains, tasks, branches, versions or update IDs and propagate to
+descendants; revoked evidence stays in planned/raw counts and costs but leaves
+eligible comparisons, marks the confirmation conclusion invalid, and leaves
+residual values descriptive only.
+
+Bench does not provide a product selection or deployment controller. Version
+admission, selection-ledger updates, branch authorization, release review and
+deployment rollout are powers of the MindIE-Agent product side; Bench only
+supplies frozen plans, public solver exchange and recomputed evidence. The
+pure source-conflict capability Bench needs remains in
+`mindie_bench.evaluation.evolution_source_audit.audit_cross_benchmark_sources`
+(cross-benchmark source/patch/media conflicts between learning and held-out
+purposes are rejected); plan-time provenance isolation remains in
+`evolution_plan_support.audit_sources`, with no duplicate controller
+implementation in the package.
+
+The standalone protocol demonstration at
+`tests/fixtures/evolution/evolution_selection.py` is test-only, is not
+packaged or installed in the wheel, and is not a supported Bench API. It keeps
+executable counterexamples for the Agent-side invariants: `evaluate_admission`
+and `check_phase_dispatch` never increment `learning_revision` or allow
+release-holdout dispatch when growth passes but retention is `HOLD`;
+`VersionSelectionController` enforces atomic idempotent replay, stale-parent
+rejection and revocation invalidation; `authorize_branch_dispatch` permits a
+pre-registered research/control branch from V₀ after product selected V₁ while
+refusing stale product parents and revoked versions;
+`prepare_release_review` / `check_release_review` / `recommend_release` /
+`conditional_deploy` detect deployment revision and online-state drift
+(including V₃→V₄→V₃), reject reused holdout sources and refuse stale
+conditional updates.
+
+### Development CPU acceptance
+
+`benchmarks/engineering/field/service-90` is the independently authored
+Appendix A development task B; it is deliberately not in
+`benchmarks/engineering/acceptance.toml`. A CPU end-to-end run uses the
+repository-only development fixture at
+`tests/fixtures/evolution/evolution_fixture_agent.py` and real field judges
+for `service-28`/`service-90`; this development mode is available only in a
+source checkout, while an installed wheel has no fixture and rejects
+`--fixture-agent`:
+
+```sh
+uv run mindie-bench evolution-plan --config /path/to/appendix-a.json \
+  --output /path/to/plan.json
+uv run mindie-bench evolution-run --plan /path/to/plan.json \
+  --output /path/to/run --fixture-agent
+uv run mindie-bench evolution-score --plan /path/to/plan.json \
+  --run /path/to/run --output /path/to/report
+```
+
+The minimal SI configuration is one pair with
+`base: benchmarks/engineering/field/service-28` and
+`near_dev: benchmarks/engineering/field/service-90`, distinct source groups,
+`learning_source: controlled_injection`, and `mutable: ["knowledge_append"]`.
+The fixture performs real CPU judging (no model calls) and is labelled
+development evidence, never product evidence. Product admission, version
+selection, release review and deployment remain solely the Agent-side product
+controller's authority. Confirmatory SI/RSI conclusions require real
+MindIE-Agent runs on independent, unexposed sources with explicit review
+thresholds.
