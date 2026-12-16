@@ -185,6 +185,58 @@ def parser():
     handoff.add_argument("--repetitions", type=int, default=1)
     handoff.add_argument("--timeout", type=int, default=480, help="seconds per model session")
     handoff.add_argument("--execute", action="store_true", help="use signed-in CLIs for billable trials")
+    evolution_plan = commands.add_parser(
+        "evolution-plan",
+        help="freeze an SI/RSI/retention/growth protocol plan with sources, versions and budgets",
+    )
+    evolution_plan.add_argument("--config", "--input", dest="config", type=Path, required=True)
+    evolution_plan.add_argument("--output", type=Path, required=True)
+    evolution_plan.add_argument("--repo", type=Path)
+    evolution_plan.add_argument("--ledger", "--exposure-ledger", dest="ledger", type=Path)
+    evolution_run = commands.add_parser(
+        "evolution-run",
+        help="execute a frozen evolution plan in dependency and blind-stage order",
+    )
+    evolution_run.add_argument("--plan", type=Path, required=True)
+    evolution_run.add_argument("--output", type=Path, required=True)
+    evolution_run.add_argument("--config", "--execution-config", dest="run_config", type=Path)
+    evolution_run.add_argument("--repo", type=Path)
+    evolution_run.add_argument(
+        "--solver-command",
+        "--agent-command",
+        "--solver",
+        dest="solver_command",
+        type=str,
+        help="public host/agent executable; JSON session request on stdin",
+    )
+    evolution_run.add_argument("--solver-arg", action="append", default=None)
+    evolution_run.add_argument(
+        "--fixture-agent",
+        action="store_true",
+        help="run the labelled development CPU fixture (no model or capability claim)",
+    )
+    evolution_run.add_argument(
+        "--native-isolation",
+        action="store_true",
+        help="run a trusted interpreter + single-file Python solver under native OS isolation",
+    )
+    evolution_run.add_argument("--judge-python", default=None)
+    evolution_run.add_argument("--ledger", "--exposure-ledger", dest="ledger", type=Path)
+    evolution_score = commands.add_parser(
+        "evolution-score",
+        help="recompute SI/RSI/retention/growth evidence offline from frozen receipts",
+    )
+    evolution_score.add_argument("--plan", type=Path, required=True)
+    evolution_score.add_argument("--run", "--run-dir", dest="run", type=Path)
+    evolution_score.add_argument("--input", type=Path)
+    evolution_score.add_argument("--receipts", type=Path, action="append")
+    evolution_score.add_argument("--updates", type=Path, action="append")
+    evolution_score.add_argument("--stage-closure", type=Path)
+    evolution_score.add_argument(
+        "--revocations", "--revocation", dest="revocations", type=Path, action="append"
+    )
+    evolution_score.add_argument("--output", type=Path, required=True)
+    evolution_score.add_argument("--markdown", type=Path)
     from mindie_bench.host_acceptance.cli import add_host_accept_subparser
 
     add_host_accept_subparser(commands)
@@ -194,6 +246,89 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "evolution-plan":
+            from mindie_bench.evaluation.evolution_plan import (
+                build_evolution_plan,
+                write_plan,
+            )
+
+            plan = build_evolution_plan(
+                args.config,
+                repo=args.repo or Path.cwd(),
+                ledger_path=args.ledger,
+            )
+            destination = write_plan(plan, args.output)
+            summary = {
+                "plan_id": plan["plan_id"],
+                "plan_sha256": plan["plan_sha256"],
+                "study_kind": plan["study_kind"],
+                "planned_summary": plan["planned_summary"],
+                "output": str(destination),
+            }
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return 0
+        if args.command == "evolution-run":
+            import shlex
+
+            from mindie_bench.runner.evolution_study import run_evolution_plan
+
+            solver_command = None
+            if args.solver_command is not None:
+                solver_command = shlex.split(args.solver_command)
+                if args.solver_arg:
+                    solver_command.extend(args.solver_arg)
+            elif args.solver_arg:
+                raise ValueError("--solver-arg requires --solver-command")
+            summary = run_evolution_plan(
+                args.plan,
+                args.output,
+                repo=args.repo,
+                config=args.run_config,
+                solver_command=solver_command,
+                fixture_agent=args.fixture_agent,
+                native_isolation=args.native_isolation,
+                judge_python=args.judge_python,
+                ledger_path=args.ledger,
+            )
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return 0 if summary.get("complete") and not summary.get("actual_failures") else 2
+        if args.command == "evolution-score":
+            from mindie_bench.scorer.evolution import score_evolution
+
+            run_input: object
+            if args.run is not None:
+                run_input = args.run
+            elif args.input is not None:
+                run_input = args.input
+            elif args.receipts:
+                run_input = args.receipts[0] if len(args.receipts) == 1 else args.receipts
+            else:
+                raise ValueError("evolution-score requires --run/--input/--receipts")
+            updates = args.updates[0] if args.updates and len(args.updates) == 1 else args.updates
+            revocations = None
+            if args.revocations:
+                if len(args.revocations) == 1:
+                    revocations = args.revocations[0]
+                else:
+                    rows: list[dict] = []
+                    for path in args.revocations:
+                        document = read_json(path)
+                        if isinstance(document.get("revocations"), list):
+                            rows.extend(document["revocations"])
+                        else:
+                            rows.append(document)
+                    revocations = rows
+            result = score_evolution(
+                args.plan,
+                run_input,
+                revocations=revocations,
+                updates=updates,
+                stage_closure=args.stage_closure,
+                output=args.output,
+                markdown_path=args.markdown,
+            )
+            print(json.dumps(result["scores"], indent=2, ensure_ascii=False))
+            return 0
         if args.command == "handoff-pilot":
             from mindie_bench.runner.handoff_pilot import run as run_handoff
 
@@ -331,7 +466,7 @@ def main(argv=None):
                 patch=args.patch, patch_sha256=args.patch_sha256, output=args.output,
             )
             print(json.dumps(result, ensure_ascii=False))
-            return {"completed_pass": 0, "completed_fail": 1}.get(result["terminal_status"], 2)
+            return {"completed_pass": 0, "completed_fail": 1}.get(result["terminal_status"], 2)  # nosec B105 - status map, not a secret
         elif args.command == "soundness":
             from mindie_bench.runner.soundness import check_soundness
 
