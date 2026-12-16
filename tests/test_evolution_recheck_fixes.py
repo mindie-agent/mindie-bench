@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from mindie_bench.evaluation.evolution_exposure import (
 from mindie_bench.evaluation.evolution_plan import (
     PlanValidationError,
     build_evolution_plan,
+    plan_semantic_digest,
     write_plan,
 )
 from mindie_bench.evaluation.evolution_protocol import (
@@ -135,13 +137,17 @@ def explicit_si_config(
     min_si_gain: float = 0.3,
     min_e2e_gain: float = 0.0,
     non_inferiority: float | None = None,
-    interval_calibrated: bool | None = None,
+    interval_calibrated: bool | None = True,
     shared_base: bool = False,
     related: bool = False,
     implicit: bool = False,
     pair_families: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build an SI plan with explicit independent source families."""
+    """Build an SI plan with explicit independent source families.
+
+    Interval calibration is registered explicitly by default (RFC 8.1); pass
+    ``interval_calibrated=None`` to leave the declaration out of the plan.
+    """
     families = pair_families or [f"f{index + 1}" for index in range(pairs_n)]
     tasks: dict[str, dict[str, Any]] = {}
     pairs: list[dict[str, Any]] = []
@@ -252,11 +258,16 @@ def explicit_rsi_config(
     min_rsi_gain: float = 0.2,
     min_strategy_gain: float = 0.2,
     claim_mode: str = "standard",
-    interval_calibrated: bool | None = None,
+    interval_calibrated: bool | None = True,
+    non_inferiority: float | None = None,
     related: bool = False,
     implicit: bool = False,
 ) -> dict[str, Any]:
-    """Build an RSI plan with explicit independent evaluation source families."""
+    """Build an RSI plan with explicit independent evaluation source families.
+
+    Interval calibration is registered explicitly by default (RFC 8.1); pass
+    ``interval_calibrated=None`` to leave the declaration out of the plan.
+    """
     tasks: dict[str, dict[str, Any]] = {
         "d1": {
             "locator": _FIELD_LOCATORS[0],
@@ -311,6 +322,8 @@ def explicit_rsi_config(
         "claim_mode": claim_mode,
         "confidence": confidence,
     }
+    if non_inferiority is not None:
+        scoring["non_inferiority"] = non_inferiority
     if interval_calibrated is not None:
         scoring["interval_calibrated"] = interval_calibrated
     config: dict[str, Any] = {
@@ -452,6 +465,273 @@ def rsi_receipts(
             terminal = "completed_pass" if passed else "completed_fail"
         receipts.append(cell_receipt(plan, cell, terminal=terminal, binding=binding))
     return receipts, updates
+
+
+_CALIBRATION_ALIASES = ("interval_calibrated", "calibrated", "calibration")
+_RSI_ROLES = ("V0", "V1", "V2_exp", "V2_control")
+_STRATEGY_OUTCOMES = {"ev1": (0, 0, 1, 0), "ev2": (0, 0, 1, 0), "ev3": (0, 0, 0, 0)}
+_STANDARD_OUTCOMES = {"ev1": (0, 1, 1, 0), "ev2": (0, 1, 1, 0), "ev3": (0, 0, 1, 0)}
+_SI_OUTCOMES = {"p1": True, "p2": True, "p3": False}
+# Scoring declarations that never state an explicit true (RFC 8.1).
+_UNCALIBRATED_DECLARATIONS: tuple[dict[str, Any], ...] = (
+    {},
+    {"interval_calibrated": None},
+    {"interval_calibrated": {}},
+    {"interval_calibrated": False},
+)
+_UNCALIBRATED_IDS = ["undeclared", "null", "empty-object", "false"]
+
+
+def with_calibration(config: dict[str, Any], **aliases: Any) -> dict[str, Any]:
+    """Return a deep copy of ``config`` whose scoring block carries only ``aliases``."""
+    replaced = copy.deepcopy(config)
+    replaced["scoring"] = {
+        key: value
+        for key, value in replaced["scoring"].items()
+        if key not in _CALIBRATION_ALIASES
+    }
+    replaced["scoring"].update(aliases)
+    return replaced
+
+
+def scoring_calibration(**changes: Any) -> Callable[[dict[str, Any]], None]:
+    """Return a frozen-plan edit that replaces every calibration alias with ``changes``."""
+
+    def edit(plan: dict[str, Any]) -> None:
+        scoring = plan["scoring"]
+        for key in _CALIBRATION_ALIASES:
+            scoring.pop(key, None)
+        scoring.update(changes)
+
+    return edit
+
+
+def _top_level_calibration(plan: dict[str, Any]) -> None:
+    """Move the declaration to the legacy top-level ``interval_calibrated`` key."""
+    plan["scoring"].pop("interval_calibrated")
+    plan["interval_calibrated"] = True
+
+
+def _top_level_calibration_conflict(plan: dict[str, Any]) -> None:
+    """Declare ``false`` in the scoring block while the top-level key says ``true``."""
+    plan["scoring"]["interval_calibrated"] = False
+    plan["interval_calibrated"] = True
+
+
+PlanEdit = Callable[[dict[str, Any]], None]
+# Frozen-plan shapes that direct scoring must treat as uncalibrated.
+_LEGACY_CALIBRATION_EDITS: tuple[tuple[str, PlanEdit], ...] = (
+    ("missing", scoring_calibration()),  # legacy plan: the key was never registered
+    ("null", scoring_calibration(interval_calibrated=None)),
+    ("empty-object", scoring_calibration(interval_calibrated={})),
+    ("object-without-flag", scoring_calibration(calibration={"calibrated": None})),
+    ("string-truthy", scoring_calibration(interval_calibrated="true")),
+    ("numeric-truthy", scoring_calibration(interval_calibrated=1)),
+    (
+        "conflicting-aliases",
+        scoring_calibration(interval_calibrated=False, calibrated=True),
+    ),
+    (
+        "conflicting-object",
+        scoring_calibration(interval_calibrated=True, calibration={"calibrated": False}),
+    ),
+)
+# Supported aliases and the legacy top-level key that still declare calibration.
+_DECLARING_CALIBRATION_EDITS: tuple[tuple[str, PlanEdit], ...] = (
+    ("calibrated-alias", scoring_calibration(calibrated=True)),
+    ("calibration-object", scoring_calibration(calibration={"calibrated": True})),
+    ("top-level-key", _top_level_calibration),
+)
+
+
+def refreeze_plan(plan: dict[str, Any], edit: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+    """Deep-copy ``plan``, apply ``edit`` to its frozen shape and rebind its digest."""
+    edited = copy.deepcopy(plan)
+    edit(edited)
+    digest = plan_semantic_digest(edited)
+    edited["plan_sha256"] = digest
+    edited["plan_digest"] = digest
+    return edited
+
+
+def undeclared_plan(config: dict[str, Any], aliases: dict[str, Any]) -> dict[str, Any]:
+    """Freeze ``config`` with ``aliases`` as its only, never-true declaration."""
+    plan = build_evolution_plan(with_calibration(config, **aliases), repo=ROOT)
+    assert plan["scoring"]["interval_calibrated"] is False
+    return plan
+
+
+def calibrated_plan(config: dict[str, Any]) -> dict[str, Any]:
+    """Freeze ``config`` with an explicit ``interval_calibrated: true`` declaration."""
+    plan = build_evolution_plan(with_calibration(config, interval_calibrated=True), repo=ROOT)
+    assert plan["scoring"]["interval_calibrated"] is True
+    return plan
+
+
+def three_family_si_config(plan_id: str) -> dict[str, Any]:
+    """Build an undeclared SI config whose outcomes would support every conclusion."""
+    return explicit_si_config(
+        plan_id,
+        pairs_n=3,
+        confidence=0.2,
+        min_si_gain=0.3,
+        non_inferiority=0.5,
+        interval_calibrated=None,
+    )
+
+
+def strategy_rsi_config(plan_id: str) -> dict[str, Any]:
+    """Build an undeclared RSI config judged by the learning-strategy criterion."""
+    return explicit_rsi_config(
+        plan_id,
+        confidence=0.2,
+        min_rsi_gain=0.3,
+        min_strategy_gain=0.3,
+        claim_mode="strategy",
+        non_inferiority=0.1,
+        interval_calibrated=None,
+    )
+
+
+def standard_rsi_config(plan_id: str) -> dict[str, Any]:
+    """Build an undeclared RSI config judged by the standard delta-RSI criterion."""
+    return explicit_rsi_config(
+        plan_id,
+        confidence=0.2,
+        min_rsi_gain=0.2,
+        claim_mode="standard",
+        non_inferiority=0.1,
+        interval_calibrated=None,
+    )
+
+
+def score_si_outcomes(plan: dict[str, Any], candidate_pass: dict[str, bool]) -> dict[str, Any]:
+    """Score ``plan`` with passing seeds and baselines failing on every near task."""
+    receipts, updates = si_receipts(plan, pair_candidate_pass=candidate_pass)
+    return score_evolution(plan, {"receipts": receipts, "updates": updates})
+
+
+def score_rsi_patterns(
+    plan: dict[str, Any], patterns: dict[str, tuple[int, int, int, int]]
+) -> dict[str, Any]:
+    """Score ``plan`` with a closed blind stage and per-task four-version outcomes."""
+    outcomes = {
+        ("chain-01", task_id, role): bool(value)
+        for task_id, values in patterns.items()
+        for role, value in zip(_RSI_ROLES, values, strict=True)
+    }
+    receipts, updates = rsi_receipts(plan, eval_outcomes=outcomes)
+    return score_evolution(
+        plan,
+        {"receipts": receipts, "updates": updates},
+        stage_closure=rsi_stage_closure(plan, updates),
+    )
+
+
+def assert_si_observations_without_conclusions(
+    report: dict[str, Any], *, calibrated: bool, clusters: int, observed: float, bounded: bool
+) -> None:
+    """Assert SI observations survive while every formal SI conclusion is withheld."""
+    si = report["si"]
+    assert si["delta_si"] == pytest.approx(observed)
+    assert si["planned_delivery"]["delta_e2e"] == pytest.approx(observed)
+    assert si["point_threshold_met"] is True
+    for name in ("delta_si", "delta_e2e"):
+        interval = si["confidence_intervals"][name]
+        assert interval["calibrated"] is calibrated
+        assert interval["clusters"] == clusters
+        assert interval["independence_proven"] is True
+        assert interval["observed"] == pytest.approx(observed)
+        assert interval["descriptive_only"] is True
+        assert interval["inference_eligible"] is False
+        assert interval["insufficient_independent_families"] is not bounded
+        if bounded:
+            assert interval["method"] == "family_cluster_bootstrap"
+            assert interval["lower"] is not None
+            assert interval["upper"] is not None
+            assert interval["interval_scope"] == "descriptive"
+        else:
+            assert interval["method"] == "observed_only_insufficient_independent_families"
+            assert interval["lower"] is None
+            assert interval["upper"] is None
+    assert si["threshold_condition_met"] is False
+    assert si["e2e_threshold_condition_met"] is False
+    assert si["non_inferiority_condition_met"] is False
+    assert si["conditions_met"] is False
+    assert si["effect_conclusion_valid"] is False
+    assert si["capability_improvement_supported"] is False
+    # Evidence integrity is intact; only the interval scope withholds conclusions.
+    assert si["confirmatory_conclusion_valid"] is True
+    assert report["formal_conclusion_valid"] is True
+    assert report["effect_conclusion_valid"] is False
+    assert report["capability_improvement_supported"] is False
+
+
+def assert_rsi_observations_without_conclusions(
+    report: dict[str, Any], *, calibrated: bool, clusters: int, observed: float
+) -> None:
+    """Assert RSI observations survive while every formal RSI conclusion is withheld."""
+    rsi = report["rsi"]
+    interval = rsi["delta_rsi_interval"]
+    assert rsi["delta_rsi"] == pytest.approx(observed)
+    assert interval["calibrated"] is calibrated
+    assert interval["clusters"] == clusters
+    assert interval["independence_proven"] is True
+    assert interval["observed"] == pytest.approx(observed)
+    assert (interval["lower"] is None) is (clusters < 2)
+    assert (interval["upper"] is None) is (clusters < 2)
+    assert interval["descriptive_only"] is True
+    assert interval["inference_eligible"] is False
+    assert rsi["first_round_gain_interval"]["inference_eligible"] is False
+    assert rsi["threshold_condition_met"] is False
+    assert rsi["strategy_gain_condition_met"] is False
+    assert rsi["non_inferiority_condition_met"] is False
+    assert rsi["effect_conclusion_valid"] is False
+    assert rsi["capability_improvement_supported"] is False
+    # Evidence integrity is intact; only the interval scope withholds conclusions.
+    assert rsi["confirmatory_conclusion_valid"] is True
+    assert report["formal_conclusion_valid"] is True
+    assert report["effect_conclusion_valid"] is False
+    assert report["capability_improvement_supported"] is False
+
+
+def assert_si_conclusions_supported(report: dict[str, Any]) -> None:
+    """Assert every formal SI conclusion follows from the inferential intervals."""
+    si = report["si"]
+    assert si["delta_si"] == pytest.approx(2 / 3)
+    assert si["delta_si_interval"]["calibrated"] is True
+    assert si["delta_si_interval"]["inference_eligible"] is True
+    assert si["delta_e2e_interval"]["inference_eligible"] is True
+    assert si["threshold_condition_met"] is True
+    assert si["e2e_threshold_condition_met"] is True
+    assert si["non_inferiority_condition_met"] is True
+    assert si["conditions_met"] is True
+    assert si["effect_conclusion_valid"] is True
+    assert si["capability_improvement_supported"] is True
+    assert report["formal_conclusion_valid"] is True
+    assert report["capability_improvement_supported"] is True
+
+
+def assert_rsi_conclusions_supported(
+    report: dict[str, Any], *, observed: float, strategy_claim: bool
+) -> None:
+    """Assert every formal RSI conclusion follows from the inferential intervals."""
+    rsi = report["rsi"]
+    assert rsi["delta_rsi"] == pytest.approx(observed)
+    assert rsi["delta_rsi_interval"]["calibrated"] is True
+    assert rsi["delta_rsi_interval"]["inference_eligible"] is True
+    assert rsi["threshold_condition_met"] is True
+    assert rsi["non_inferiority_condition_met"] is True
+    assert rsi["effect_conclusion_valid"] is True
+    assert rsi["capability_improvement_supported"] is True
+    assert report["formal_conclusion_valid"] is True
+    assert report["capability_improvement_supported"] is True
+    if strategy_claim:
+        assert rsi["strategy_gain_condition_met"] is True
+        assert rsi["strategy_criterion_met"] is True
+    else:
+        assert rsi["direction_condition_met"] is True
+        assert rsi["standard_conditions_met"] is True
 
 
 def test_formal_conclusion_requires_all_planned_stages_complete() -> None:
@@ -793,6 +1073,8 @@ def test_shared_lineage_and_single_family_intervals_are_descriptive_without_conc
         assert result["conditions_met"] is False
         assert result["capability_improvement_supported"] is False
         interval = result["delta_si_interval"]
+        # The block comes from shared lineage, not from an uncalibrated plan.
+        assert interval["calibrated"] is True
         assert interval["method"] == "observed_only_insufficient_independent_families"
         assert interval["insufficient_independent_families"] is True
         assert interval["clusters"] == 1
@@ -1498,6 +1780,7 @@ def test_shared_lineage_related_sources_unproven_independence_and_uncalibrated_a
     assert unproven["delta_si"] == pytest.approx(2 / 3)
     unproven_interval = unproven["delta_si_interval"]
     assert unproven_interval["clusters"] == 3
+    assert unproven_interval["calibrated"] is True
     assert unproven_interval["independence_proven"] is False
     assert unproven_interval["descriptive_only"] is True
     assert unproven_interval["inference_eligible"] is False
@@ -1530,6 +1813,7 @@ def test_shared_lineage_related_sources_unproven_independence_and_uncalibrated_a
     assert related["delta_si"] == pytest.approx(2 / 3)
     related_interval = related["delta_si_interval"]
     assert related_interval["clusters"] == 2
+    assert related_interval["calibrated"] is True
     assert related_interval["shared_lineage"] is True
     assert related_interval["cross_family_correlated"] is True
     assert related_interval["independence_proven"] is True
@@ -1604,6 +1888,7 @@ def test_interval_aggregation_keeps_task_family_chain_weights() -> None:
     assert si["planned_delivery"]["delta_e2e"] == pytest.approx(0.625)
     interval = si["delta_si_interval"]
     assert interval["clusters"] == 3
+    assert interval["calibrated"] is True
     assert interval["observed"] == pytest.approx(0.625)
     assert interval["lower"] is not None
     assert interval["upper"] is not None
@@ -1760,6 +2045,7 @@ def test_rsi_independent_sources_confidence_and_descriptive_shared_lineage() -> 
     assert related["delta_rsi"] == pytest.approx(2 / 3)
     related_interval = related["delta_rsi_interval"]
     assert related_interval["clusters"] == 2
+    assert related_interval["calibrated"] is True
     assert related_interval["shared_lineage"] is True
     assert related_interval["cross_family_correlated"] is True
     assert related_interval["descriptive_only"] is True
@@ -1774,3 +2060,225 @@ def test_rsi_independent_sources_confidence_and_descriptive_shared_lineage() -> 
     assert related["confirmatory_conclusion_valid"] is True
     assert related_report["formal_conclusion_valid"] is True
     assert related_report["capability_improvement_supported"] is False
+
+
+@pytest.mark.parametrize(
+    "aliases",
+    [
+        *_UNCALIBRATED_DECLARATIONS,
+        {"calibrated": None},
+        {"calibration": None},
+        {"calibration": {"calibrated": None}},
+        {"calibration": {"dev_set": "families-v1"}},
+        {"interval_calibrated": None, "calibrated": False},
+    ],
+)
+def test_plan_construction_defaults_interval_calibration_to_false(aliases: dict[str, Any]) -> None:
+    for config in (si_config("cal-default-si"), rsi_config("cal-default-rsi")):
+        plan = build_evolution_plan(with_calibration(config, **aliases), repo=ROOT)
+        # RFC 8.1: a missing, null or empty-object declaration is uncalibrated.
+        assert plan["scoring"]["interval_calibrated"] is False
+
+
+def test_plan_construction_only_explicit_true_declares_calibration() -> None:
+    base = si_config("cal-explicit", scoring={"families": {"fam": 1.0}})
+
+    def frozen(aliases: dict[str, Any]) -> Any:
+        plan = build_evolution_plan(with_calibration(base, **aliases), repo=ROOT)
+        return plan["scoring"]["interval_calibrated"]
+
+    # Supported aliases remain accepted while they agree.
+    for aliases in (
+        {"interval_calibrated": True},
+        {"calibrated": True},
+        {"calibration": True},
+        {"calibration": {"calibrated": True, "dev_set": "families-v1"}},
+        {"interval_calibrated": True, "calibrated": True},
+        {"interval_calibrated": None, "calibrated": True},
+        {"calibration": {}, "calibrated": True},
+    ):
+        assert frozen(aliases) is True
+    assert frozen({"interval_calibrated": False, "calibrated": False}) is False
+
+    # Disagreeing aliases are rejected before any dispatch.
+    for conflict_aliases in (
+        {"interval_calibrated": False, "calibrated": True},
+        {"interval_calibrated": True, "calibration": {"calibrated": False}},
+        {"calibrated": False, "interval_calibrated": None, "calibration": {"calibrated": True}},
+    ):
+        with pytest.raises(PlanValidationError, match="calibration declarations conflict"):
+            frozen(conflict_aliases)
+
+    # Strings, numbers and other truthy values never declare calibration.
+    for value in (
+        "true",
+        "True",
+        "yes",
+        "1",
+        "false",
+        1,
+        1.0,
+        0,
+        [True],
+        {"calibrated": "true"},
+        {"calibrated": 1},
+    ):
+        with pytest.raises(PlanValidationError, match="must be a boolean or calibration object"):
+            frozen({"interval_calibrated": value})
+
+
+def test_calibrated_si_supports_formal_conclusions() -> None:
+    # Positive control for every withheld-conclusion case below.
+    plan = calibrated_plan(three_family_si_config("cal-si-true"))
+    assert_si_conclusions_supported(score_si_outcomes(plan, _SI_OUTCOMES))
+
+
+@pytest.mark.parametrize("aliases", _UNCALIBRATED_DECLARATIONS, ids=_UNCALIBRATED_IDS)
+def test_undeclared_si_keeps_observations_without_conclusions(aliases: dict[str, Any]) -> None:
+    plan = undeclared_plan(three_family_si_config("cal-si-undeclared"), aliases)
+    assert_si_observations_without_conclusions(
+        score_si_outcomes(plan, _SI_OUTCOMES),
+        calibrated=False,
+        clusters=3,
+        observed=2 / 3,
+        bounded=True,
+    )
+
+
+def test_single_family_si_keeps_observations_without_conclusions() -> None:
+    # Even an explicit true cannot bound a single independent source family.
+    single = build_evolution_plan(
+        explicit_si_config(
+            "cal-single-family-si",
+            pairs_n=1,
+            confidence=0.2,
+            min_si_gain=0.3,
+            non_inferiority=0.5,
+        ),
+        repo=ROOT,
+    )
+    assert single["scoring"]["interval_calibrated"] is True
+    assert_si_observations_without_conclusions(
+        score_si_outcomes(single, {"p1": True}),
+        calibrated=True,
+        clusters=1,
+        observed=1.0,
+        bounded=False,
+    )
+
+
+@pytest.mark.parametrize("case", _LEGACY_CALIBRATION_EDITS, ids=lambda case: case[0])
+def test_direct_si_scoring_treats_legacy_shapes_as_uncalibrated(
+    case: tuple[str, PlanEdit],
+) -> None:
+    # Old plans and malformed declarations keep observations without conclusions.
+    report = score_si_outcomes(
+        refreeze_plan(calibrated_plan(three_family_si_config("cal-si-legacy")), case[1]),
+        _SI_OUTCOMES,
+    )
+    assert_si_observations_without_conclusions(
+        report, calibrated=False, clusters=3, observed=2 / 3, bounded=True
+    )
+
+
+def test_direct_si_scoring_honours_declaring_aliases() -> None:
+    calibrated = calibrated_plan(three_family_si_config("cal-si-legacy"))
+    # Supported aliases and the legacy top-level key still declare calibration.
+    for _, edit in _DECLARING_CALIBRATION_EDITS:
+        assert_si_conclusions_supported(
+            score_si_outcomes(refreeze_plan(calibrated, edit), _SI_OUTCOMES)
+        )
+    # A top-level claim cannot override an explicit uncalibrated scoring block.
+    report = score_si_outcomes(
+        refreeze_plan(calibrated, _top_level_calibration_conflict), _SI_OUTCOMES
+    )
+    assert_si_observations_without_conclusions(
+        report, calibrated=False, clusters=3, observed=2 / 3, bounded=True
+    )
+
+
+def test_calibrated_rsi_supports_formal_conclusions() -> None:
+    # Positive controls for every withheld-conclusion case below.
+    strategy = calibrated_plan(strategy_rsi_config("cal-rsi-strategy-true"))
+    assert_rsi_conclusions_supported(
+        score_rsi_patterns(strategy, _STRATEGY_OUTCOMES), observed=2 / 3, strategy_claim=True
+    )
+    standard = calibrated_plan(standard_rsi_config("cal-rsi-standard-true"))
+    assert_rsi_conclusions_supported(
+        score_rsi_patterns(standard, _STANDARD_OUTCOMES), observed=1 / 3, strategy_claim=False
+    )
+
+
+@pytest.mark.parametrize("aliases", _UNCALIBRATED_DECLARATIONS, ids=_UNCALIBRATED_IDS)
+def test_undeclared_rsi_strategy_claim_withholds_conclusions(aliases: dict[str, Any]) -> None:
+    plan = undeclared_plan(strategy_rsi_config("cal-rsi-strategy-undeclared"), aliases)
+    report = score_rsi_patterns(plan, _STRATEGY_OUTCOMES)
+    # No strategy improvement, formal effect or non-inferiority conclusion.
+    assert report["rsi"]["strategy_criterion_met"] is False
+    assert report["rsi"]["standard_conditions_met"] is False
+    assert_rsi_observations_without_conclusions(
+        report, calibrated=False, clusters=3, observed=2 / 3
+    )
+
+
+def test_single_family_rsi_strategy_claim_withholds_conclusions() -> None:
+    # Even an explicit true cannot bound a single independent source family.
+    single = build_evolution_plan(
+        explicit_rsi_config(
+            "cal-rsi-strategy-single-family",
+            eval_n=1,
+            confidence=0.2,
+            min_rsi_gain=0.3,
+            min_strategy_gain=0.3,
+            claim_mode="strategy",
+            non_inferiority=0.1,
+        ),
+        repo=ROOT,
+    )
+    assert single["scoring"]["interval_calibrated"] is True
+    report = score_rsi_patterns(single, _STRATEGY_OUTCOMES)
+    assert report["rsi"]["strategy_criterion_met"] is False
+    assert_rsi_observations_without_conclusions(report, calibrated=True, clusters=1, observed=1.0)
+
+
+@pytest.mark.parametrize("aliases", _UNCALIBRATED_DECLARATIONS, ids=_UNCALIBRATED_IDS)
+def test_undeclared_rsi_standard_claim_withholds_conclusions(aliases: dict[str, Any]) -> None:
+    plan = undeclared_plan(standard_rsi_config("cal-rsi-standard-undeclared"), aliases)
+    report = score_rsi_patterns(plan, _STANDARD_OUTCOMES)
+    # The point-estimate direction stays visible; no formal effect follows.
+    assert report["rsi"]["direction_condition_met"] is True
+    assert report["rsi"]["standard_conditions_met"] is False
+    assert_rsi_observations_without_conclusions(
+        report, calibrated=False, clusters=3, observed=1 / 3
+    )
+
+
+@pytest.mark.parametrize("case", _LEGACY_CALIBRATION_EDITS, ids=lambda case: case[0])
+def test_direct_rsi_scoring_treats_legacy_shapes_as_uncalibrated(
+    case: tuple[str, PlanEdit],
+) -> None:
+    report = score_rsi_patterns(
+        refreeze_plan(calibrated_plan(strategy_rsi_config("cal-rsi-legacy")), case[1]),
+        _STRATEGY_OUTCOMES,
+    )
+    assert report["rsi"]["strategy_criterion_met"] is False
+    assert_rsi_observations_without_conclusions(
+        report, calibrated=False, clusters=3, observed=2 / 3
+    )
+
+
+def test_direct_rsi_scoring_honours_declaring_aliases() -> None:
+    calibrated = calibrated_plan(strategy_rsi_config("cal-rsi-legacy"))
+    # Supported aliases and the legacy top-level key still declare calibration.
+    for _, edit in _DECLARING_CALIBRATION_EDITS:
+        assert_rsi_conclusions_supported(
+            score_rsi_patterns(refreeze_plan(calibrated, edit), _STRATEGY_OUTCOMES),
+            observed=2 / 3,
+            strategy_claim=True,
+        )
+    # A top-level claim cannot override an explicit uncalibrated scoring block.
+    report = score_rsi_patterns(
+        refreeze_plan(calibrated, _top_level_calibration_conflict), _STRATEGY_OUTCOMES
+    )
+    assert report["rsi"]["delta_rsi_interval"]["calibrated"] is False
+    assert report["rsi"]["strategy_criterion_met"] is False

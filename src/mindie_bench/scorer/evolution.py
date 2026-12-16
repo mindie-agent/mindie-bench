@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from mindie_bench.evaluation.evolution_plan import load_plan, verify_plan_digest
+from mindie_bench.evaluation.evolution_plan_support import interval_calibration_state
 from mindie_bench.evaluation.evolution_protocol import (
     STAGE_CLOSURE_SCHEMA,
     STUDY_REPORT_SCHEMA,
@@ -332,19 +333,20 @@ def _interval_independence_proven(
 
 
 def _interval_calibrated(plan: Mapping[str, Any]) -> bool:
-    """Honour an explicit uncalibrated declaration; otherwise use frozen method."""
-    scoring = plan.get("scoring") or {}
-    raw: object = None
-    if isinstance(scoring, Mapping):
-        for key in ("interval_calibrated", "calibrated", "calibration"):
-            if key in scoring:
-                raw = scoring[key]
-                break
-    if raw is None:
-        raw = plan.get("interval_calibrated")
-    if isinstance(raw, Mapping):
-        raw = raw.get("calibrated")
-    return True if raw is None else raw is True
+    """Return whether the frozen plan explicitly declares a calibrated interval.
+
+    Missing, ``null`` and empty-object declarations, non-boolean values and
+    conflicting aliases never declare calibration, so the plan is uncalibrated
+    (RFC 8.1). The legacy top-level ``interval_calibrated`` key is read together
+    with the scoring block and must agree with it.
+    """
+    scoring = plan.get("scoring")
+    scopes: list[Mapping[str, object]] = (
+        [scoring] if isinstance(scoring, Mapping) else []
+    )
+    if "interval_calibrated" in plan:
+        scopes.append({"interval_calibrated": plan["interval_calibrated"]})
+    return interval_calibration_state(*scopes) == "calibrated"
 
 
 def _row_involved_tasks(

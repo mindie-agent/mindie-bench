@@ -18,7 +18,7 @@ import shlex
 import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mindie_bench.evaluation.evolution_protocol import (
     canonical_digest,
@@ -79,6 +79,9 @@ _SOURCE_PURPOSE_ALIASES = {
     "diagnostic": "diagnostic",
     "diagnostics": "diagnostic",
 }
+_INTERVAL_CALIBRATION_ALIASES = ("interval_calibrated", "calibrated", "calibration")
+
+IntervalCalibration = Literal["calibrated", "uncalibrated", "conflict", "invalid"]
 
 
 class PlanValidationError(ValueError):
@@ -91,6 +94,41 @@ def get_alias(data: Mapping[str, Any], names: Sequence[str], default: Any = None
         if name in data and data[name] is not None:
             return data[name]
     return default
+
+
+def interval_calibration_state(*scopes: Mapping[str, object]) -> IntervalCalibration:
+    """Classify the interval-calibration declaration of a study plan.
+
+    A missing, ``null`` or empty-object declaration states nothing, so the plan
+    is uncalibrated (RFC 8.1). Only a stated boolean ``true`` declares a
+    calibrated interval, and every stated alias must agree.
+
+    Args:
+        scopes: Mappings searched in order for the ``interval_calibrated``,
+            ``calibrated`` and ``calibration`` aliases.
+
+    Returns:
+        ``calibrated`` when all stated aliases are ``true``; ``uncalibrated``
+        when nothing is stated or all stated aliases are ``false``; ``conflict``
+        when stated aliases disagree; ``invalid`` when a stated value is neither
+        a boolean nor an object with a boolean ``calibrated`` entry.
+    """
+    stated: set[bool] = set()
+    for scope in scopes:
+        for alias in _INTERVAL_CALIBRATION_ALIASES:
+            if alias not in scope:
+                continue
+            value = scope[alias]
+            if isinstance(value, Mapping):
+                value = value.get("calibrated")
+            if value is None:
+                continue
+            if type(value) is not bool:
+                return "invalid"
+            stated.add(value)
+    if len(stated) > 1:
+        return "conflict"
+    return "calibrated" if True in stated else "uncalibrated"
 
 
 def diagnostic_enabled(value: object) -> bool:
@@ -660,12 +698,10 @@ def normalize_scoring(
     for task_id in tasks:
         if task_id not in hints and tasks[task_id].get("scoring_family"):
             hints[task_id] = str(tasks[task_id]["scoring_family"])
-    calibration_raw = get_alias(
-        scoring_raw, ("interval_calibrated", "calibrated", "calibration")
-    )
-    if isinstance(calibration_raw, Mapping):
-        calibration_raw = calibration_raw.get("calibrated")
-    if calibration_raw is not None and not isinstance(calibration_raw, bool):
+    calibration = interval_calibration_state(scoring_raw)
+    if calibration == "conflict":
+        raise PlanValidationError("scoring interval calibration declarations conflict")
+    if calibration == "invalid":
         raise PlanValidationError(
             "scoring.interval_calibrated must be a boolean or calibration object"
         )
@@ -673,7 +709,8 @@ def normalize_scoring(
         "families": dict(sorted(weights.items())),
         "task_families": dict(sorted(hints.items())),
         "thresholds": thresholds,
-        "interval_calibrated": True if calibration_raw is None else calibration_raw,
+        # RFC 8.1: an undeclared plan is uncalibrated; only an explicit true declares.
+        "interval_calibrated": calibration == "calibrated",
         "primary_metric": get_alias(
             scoring_raw, ("primary_metric",), config.get("primary_metric")
         ),
